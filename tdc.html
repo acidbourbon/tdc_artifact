@@ -78,6 +78,7 @@
   }
   button:hover:not(:disabled) { filter: brightness(1.12); }
   button:disabled { opacity: .35; cursor: default; }
+  input:disabled { opacity: .35; cursor: default; }
   #pauseBtn { background: var(--amber); }
   #pauseBtn.paused { background: var(--green); }
   #resetBtn { background: var(--red); color: #fff; }
@@ -144,6 +145,16 @@
     <input type="number" id="fTrigNum" class="wide" min="1" max="200000" step="0.000001" value="1500">
     <span class="unit">Hz</span>
   </div>
+  <div class="ctl">
+    <input type="checkbox" id="winChk">
+    <label for="winChk">Trigger window</label>
+  </div>
+  <div class="ctl">
+    <label for="twinSlider">T_window</label>
+    <input type="range" id="twinSlider" min="1" max="1000000" step="1" value="1000">
+    <input type="number" id="twinNum" class="wide" min="1" max="1000000" step="0.000001" value="1000">
+    <span class="unit">ns</span>
+  </div>
   <div class="break"></div>
   <div class="btns">
     <button id="startBtn">Start</button>
@@ -167,7 +178,8 @@
   Space = start / pause, R = reset · all parameters are live-adjustable ·
   changing taps clears the histogram · dashed amber line = T_clk/tp (end of sub-clock range),
   green line = where the next recorded edge will land ·
-  with trigger logic on, only the first pulser edge after each trigger is recorded
+  with trigger logic on, only the first pulser edge after each trigger is recorded ·
+  with trigger window on, that edge must arrive within T_window after the trigger
 </div>
 
 <script>
@@ -190,7 +202,7 @@ const plotT = M.top,  plotB = H - M.bottom;
 const plotW = plotR - plotL, plotH = plotB - plotT;
 
 /* ---------------- Defaults & state ---------------- */
-const DEFAULTS = { nTaps: 500, tp: 20, fTDC: 150, fPulser: 10001.1, fTrigger: 1500 };
+const DEFAULTS = { nTaps: 500, tp: 20, fTDC: 150, fPulser: 10001.1, fTrigger: 1500, twinNs: 1000 };
 
 let nTaps   = DEFAULTS.nTaps;    // number of delay elements
 let tp      = DEFAULTS.tp;       // ps per element
@@ -206,7 +218,9 @@ let pulsePhase = 0;   // edge phase within the current TDC cycle, in cycles [0,1
 let nextPulseAt = 0;  // sim time of next pulser edge
 let nextTrigAt  = 0;  // sim time of next trigger (on the TDC clock grid)
 let trigEnabled = false;
-let armed = false;    // trigger fired, waiting for the next pulser edge
+let windowOn = false; // trigger window active (only meaningful with trigEnabled)
+let TwinNs   = DEFAULTS.twinNs; // window length, ns
+let armedUntil = -1;  // sim time until which an armed recorder accepts an edge (-1 = not armed)
 let simTime = 0;
 let lastBox = null;
 let state = "idle";    // idle | running | paused
@@ -238,14 +252,27 @@ function boxForPhase(phase) {
   return Math.floor(d.tapsPerCycle * (1 - phase));
 }
 
-/* Box where the next RECORDED edge will land (trigger-aware). */
+/* Box where the next RECORDED edge will land (trigger- and window-aware).
+   Fast-forwards through the future trigger/edge sequence; null if none within the horizon. */
 function nextRecordedBox() {
-  if (!trigEnabled || armed) return boxForPhase(pulsePhase);
+  if (!trigEnabled) return boxForPhase(pulsePhase);
   const d = derived();
   const Tp = 1 / fPulser;
-  if (nextPulseAt >= nextTrigAt) return boxForPhase(pulsePhase); // next pulse arrives at/after trigger
-  const j = Math.floor((nextTrigAt - nextPulseAt) / Tp) + 1;     // pulses skipped until after the trigger
-  return boxForPhase((pulsePhase + j * d.frac) % 1);
+  const Ttrig = d.trigPeriod * d.Tclk;
+  const win = windowOn ? TwinNs * 1e-9 : Infinity;
+  let tEdge = nextPulseAt, phase = pulsePhase;
+  let tTrig = nextTrigAt, tWin = armedUntil;
+  for (let guard = 0; guard < 100000; guard++) {
+    if (tWin >= 0 && tEdge <= tWin) return boxForPhase(phase);
+    if (tTrig <= tEdge) {            // trigger fires (ties go to the trigger)
+      tWin = tTrig + win;            // (re-)arm; a new trigger restarts the window
+      tTrig += Ttrig;
+    } else {
+      tEdge += Tp;
+      phase = (phase + d.frac) % 1;
+    }
+  }
+  return null;
 }
 
 /* ---------------- Simulation step ---------------- */
@@ -259,12 +286,12 @@ function advance(dtSim) {
     if (nextTrigAt <= nextPulseAt) {
       if (nextTrigAt > simTime) break;
       // trigger pulse (on the TDC clock grid); free-running, arms the recorder if enabled
-      if (trigEnabled) armed = true;
+      if (trigEnabled) armedUntil = nextTrigAt + (windowOn ? TwinNs * 1e-9 : Infinity);
       nextTrigAt += Ttrig;
     } else {
       if (nextPulseAt > simTime) break;
       // pulser edge
-      if (!trigEnabled || armed) {
+      if (!trigEnabled || (armedUntil >= 0 && nextPulseAt <= armedUntil)) {
         total++;
         const box = boxForPhase(pulsePhase);
         if (box < 0 || box >= nTaps) overflow++;
@@ -272,7 +299,7 @@ function advance(dtSim) {
       } else {
         ignored++;
       }
-      if (armed) armed = false;
+      if (armedUntil >= 0) armedUntil = -1; // consumed, or window expired
       pulsePhase = (pulsePhase + d.frac) % 1;
       nextPulseAt += Tp;
     }
@@ -286,7 +313,7 @@ function resetSim() {
   pulsePhase = 0;
   nextPulseAt = 0;
   nextTrigAt = 0;
-  armed = false;
+  armedUntil = -1;
   simTime = 0;
   lastBox = null;
   ignored = 0;
@@ -425,24 +452,26 @@ function draw() {
     ctx.stroke();
   }
 
-  /* next recorded-edge marker (trigger-aware) */
+  /* next recorded-edge marker (trigger/window-aware) */
   const nextBox = nextRecordedBox();
-  const nb = Math.max(0, Math.min(nTaps - 1, nextBox));
-  const xNext = plotL + (nb + 0.5) / nTaps * plotW;
-  ctx.strokeStyle = "rgba(34,197,94,.9)";
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(xNext, plotT - 4);
-  ctx.lineTo(xNext, plotB);
-  ctx.stroke();
-  ctx.lineWidth = 1;
-  ctx.fillStyle = "rgba(34,197,94,.9)";
-  ctx.beginPath();
-  ctx.moveTo(xNext, plotT - 4);
-  ctx.lineTo(xNext - 4, plotT - 12);
-  ctx.lineTo(xNext + 4, plotT - 12);
-  ctx.closePath();
-  ctx.fill();
+  if (nextBox !== null) {
+    const nb = Math.max(0, Math.min(nTaps - 1, nextBox));
+    const xNext = plotL + (nb + 0.5) / nTaps * plotW;
+    ctx.strokeStyle = "rgba(34,197,94,.9)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(xNext, plotT - 4);
+    ctx.lineTo(xNext, plotB);
+    ctx.stroke();
+    ctx.lineWidth = 1;
+    ctx.fillStyle = "rgba(34,197,94,.9)";
+    ctx.beginPath();
+    ctx.moveTo(xNext, plotT - 4);
+    ctx.lineTo(xNext - 4, plotT - 12);
+    ctx.lineTo(xNext + 4, plotT - 12);
+    ctx.closePath();
+    ctx.fill();
+  }
 
   /* x axis */
   ctx.strokeStyle = "rgba(148,163,184,.4)";
@@ -487,8 +516,13 @@ function updateReadouts() {
   overCountEl.textContent = overflow.toLocaleString();
   overCountEl.className = overflow > 0 ? "warn" : "";
   const nb = nextRecordedBox();
-  nextTapEl.textContent = (nb < 0 || nb >= nTaps) ? "overflow" : String(nb);
-  nextTapEl.className = (nb < 0 || nb >= nTaps) ? "warn" : "";
+  if (nb === null) {
+    nextTapEl.textContent = "—";
+    nextTapEl.className = "";
+  } else {
+    nextTapEl.textContent = (nb < 0 || nb >= nTaps) ? "overflow" : String(nb);
+    nextTapEl.className = (nb < 0 || nb >= nTaps) ? "warn" : "";
+  }
   walkRateEl.textContent = d.stepTaps > 1e-9 ? d.stepTaps.toFixed(3) + " taps/pulse" : "stationary (commensurate)";
   const subOff = d.frac * d.TclkPs; // sub-cycle offset of the pulse, in ps
   const subOffStr = subOff >= 1000 ? (subOff / 1000).toFixed(3) + " ns" : subOff.toFixed(3) + " ps";
@@ -499,7 +533,7 @@ function updateReadouts() {
     "Δt = " + Math.floor(d.cycPerPulse).toLocaleString() + " cycles + " + subOffStr + " · " +
     "full walk ≈ " + fmtTime(d.sweepTime) + " · " +
     "trigger = " + d.trigPeriod.toLocaleString() + " cycles (real " + d.fTrigReal.toFixed(4) + " Hz" +
-    (trigEnabled ? ", gating on" : ", gating off") + ")" +
+    (trigEnabled ? (windowOn ? ", gating on + window " + TwinNs.toLocaleString() + " ns" : ", gating on") : ", gating off") + ")" +
     (d.overflowFrac > 0 ? " · " + (d.overflowFrac * 100).toFixed(1) + "% of events overflow (chain < T_clk)" : "");
 }
 
@@ -532,6 +566,9 @@ const fPulserNum    = document.getElementById("fPulserNum");
 const fTrigSlider   = document.getElementById("fTrigSlider");
 const fTrigNum      = document.getElementById("fTrigNum");
 const trigChk       = document.getElementById("trigChk");
+const winChk        = document.getElementById("winChk");
+const twinSlider    = document.getElementById("twinSlider");
+const twinNum       = document.getElementById("twinNum");
 
 function setState(s) {
   state = s;
@@ -578,6 +615,17 @@ function setFTrigger(v) {
   fTrigSlider.value = r;
   fTrigNum.value = r;
 }
+function setTwin(v) {
+  TwinNs = Math.min(1000000, Math.max(1, v));
+  const r = Math.round(TwinNs * 1e6) / 1e6;
+  twinSlider.value = r;
+  twinNum.value = r;
+}
+function updateTrigControls() {
+  winChk.disabled = !trigEnabled;
+  twinSlider.disabled = !trigEnabled || !windowOn;
+  twinNum.disabled = !trigEnabled || !windowOn;
+}
 
 function resetToDefaults() {
   setTaps(DEFAULTS.nTaps);
@@ -587,6 +635,10 @@ function resetToDefaults() {
   setFTrigger(DEFAULTS.fTrigger);
   trigChk.checked = false;
   trigEnabled = false;
+  winChk.checked = false;
+  windowOn = false;
+  setTwin(DEFAULTS.twinNs);
+  updateTrigControls();
   resetSim();
   setState("idle");
 }
@@ -609,7 +661,11 @@ fPulserSlider.addEventListener("input", () => { fPulserNum.value = fPulserSlider
 fPulserNum.addEventListener("change",   () => setFPulser(+fPulserNum.value || DEFAULTS.fPulser));
 fTrigSlider.addEventListener("input",   () => { fTrigNum.value = fTrigSlider.value; setFTrigger(+fTrigSlider.value); });
 fTrigNum.addEventListener("change",     () => setFTrigger(+fTrigNum.value || DEFAULTS.fTrigger));
-trigChk.addEventListener("change",      () => { trigEnabled = trigChk.checked; });
+trigChk.addEventListener("change",      () => { trigEnabled = trigChk.checked; updateTrigControls(); });
+winChk.addEventListener("change",       () => { windowOn = winChk.checked; updateTrigControls(); });
+twinSlider.addEventListener("input",    () => { twinNum.value = twinSlider.value; setTwin(+twinSlider.value); });
+twinNum.addEventListener("change",      () => setTwin(+twinNum.value || DEFAULTS.twinNs));
+updateTrigControls();
 
 window.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT") return;

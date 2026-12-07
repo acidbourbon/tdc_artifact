@@ -37,6 +37,13 @@ No dependencies, no build step — just open [`tdc.html`](tdc.html) in a browser
   ignored (counted under *Ignored*) until the next trigger. With the checkbox
   disabled, every pulser edge is recorded, as before.
 
+  Optionally, the trigger logic can be restricted by a **trigger window** (second
+  checkbox): when on, an armed recorder only accepts an edge that arrives within
+  `T_window` (default 1 µs) after the trigger. Edges that miss the window are
+  ignored. If a new trigger fires before the window has expired (or before an edge
+  was recorded), the window restarts at the new trigger. The window — and its
+  `T_window` control — is only active while the trigger logic is enabled.
+
 ## Controls
 
 | Control | Range | Default |
@@ -47,6 +54,8 @@ No dependencies, no build step — just open [`tdc.html`](tdc.html) in a browser
 | `F_pulser` | 0.1 – 200 kHz (6-decimal text box) | 10001.1 Hz |
 | `F_trigger` | 1 – 200 kHz (6-decimal text box) | 1500 Hz |
 | Trigger logic | on/off | off |
+| Trigger window | on/off (needs trigger logic) | off |
+| `T_window` | 1 ns – 1 ms (6-decimal text box) | 1000 ns |
 
 Every parameter is adjustable live while the simulation runs. Sliders give coarse
 control, the text boxes accept 6 decimal places for precise values.
