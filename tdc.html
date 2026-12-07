@@ -130,8 +130,8 @@
   </div>
   <div class="ctl">
     <label for="fPulserSlider">F_pulser</label>
-    <input type="range" id="fPulserSlider" min="0.1" max="200000" step="0.001" value="1001.1">
-    <input type="number" id="fPulserNum" class="wide" min="0.1" max="200000" step="0.000001" value="1001.1">
+    <input type="range" id="fPulserSlider" min="0.1" max="200000" step="0.001" value="10001.1">
+    <input type="number" id="fPulserNum" class="wide" min="0.1" max="200000" step="0.000001" value="10001.1">
     <span class="unit">Hz</span>
   </div>
   <div class="ctl">
@@ -140,8 +140,8 @@
   </div>
   <div class="ctl">
     <label for="fTrigSlider">F_trigger</label>
-    <input type="range" id="fTrigSlider" min="1" max="200000" step="0.001" value="100">
-    <input type="number" id="fTrigNum" class="wide" min="1" max="200000" step="0.000001" value="100">
+    <input type="range" id="fTrigSlider" min="1" max="200000" step="0.001" value="1500">
+    <input type="number" id="fTrigNum" class="wide" min="1" max="200000" step="0.000001" value="1500">
     <span class="unit">Hz</span>
   </div>
   <div class="break"></div>
@@ -190,7 +190,7 @@ const plotT = M.top,  plotB = H - M.bottom;
 const plotW = plotR - plotL, plotH = plotB - plotT;
 
 /* ---------------- Defaults & state ---------------- */
-const DEFAULTS = { nTaps: 500, tp: 20, fTDC: 150, fPulser: 1001.1, fTrigger: 100 };
+const DEFAULTS = { nTaps: 500, tp: 20, fTDC: 150, fPulser: 10001.1, fTrigger: 1500 };
 
 let nTaps   = DEFAULTS.nTaps;    // number of delay elements
 let tp      = DEFAULTS.tp;       // ps per element

@@ -44,8 +44,8 @@ No dependencies, no build step — just open [`tdc.html`](tdc.html) in a browser
 | `taps` | 10 – 4,000 | 500 |
 | `tp` | 1 – 100 ps | 20 ps |
 | `F_TDC` | 10 – 400 MHz (6-decimal text box) | 150 MHz |
-| `F_pulser` | 0.1 – 200 kHz (6-decimal text box) | 1001.1 Hz |
-| `F_trigger` | 1 – 200 kHz (6-decimal text box) | 100 Hz |
+| `F_pulser` | 0.1 – 200 kHz (6-decimal text box) | 10001.1 Hz |
+| `F_trigger` | 1 – 200 kHz (6-decimal text box) | 1500 Hz |
 | Trigger logic | on/off | off |
 
 Every parameter is adjustable live while the simulation runs. Sliders give coarse
