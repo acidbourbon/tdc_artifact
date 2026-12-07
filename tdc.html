@@ -83,6 +83,7 @@
   #pauseBtn.paused { background: var(--green); }
   #resetBtn { background: var(--red); color: #fff; }
   #defaultsBtn { background: var(--slate); color: #fff; }
+  #clrBufBtn { background: var(--slate); color: #fff; }
   canvas {
     background: var(--panel);
     border: 1px solid var(--border);
@@ -155,16 +156,37 @@
     <input type="number" id="twinNum" class="wide" min="1" max="1000000" step="0.000001" value="1000">
     <span class="unit">ns</span>
   </div>
+  <div class="ctl">
+    <label for="errnSlider">buffer</label>
+    <input type="range" id="errnSlider" min="1000" max="1000000" step="1000" value="100000">
+    <input type="number" id="errnNum" class="wide" min="1000" max="1000000" step="1" value="100000">
+    <span class="unit">events</span>
+  </div>
+  <div class="ctl">
+    <input type="checkbox" id="infChk">
+    <label for="infChk">Infinite buffer</label>
+  </div>
+  <div class="ctl">
+    <label for="errrSlider">Δt range</label>
+    <input type="range" id="errrSlider" min="0.01" max="100" step="0.01" value="1">
+    <input type="number" id="errrNum" class="wide" min="0.01" max="100" step="0.000001" value="1">
+    <span class="unit">±ns</span>
+  </div>
   <div class="break"></div>
   <div class="btns">
     <button id="startBtn">Start</button>
     <button id="pauseBtn" disabled>Pause</button>
     <button id="resetBtn">Reset</button>
+    <button id="calibBtn">Calculate calib. curve</button>
+    <button id="errBtn">Calculate Δt hist.</button>
+    <button id="clrBufBtn">Clear buffer</button>
     <button id="defaultsBtn">Reset to defaults</button>
   </div>
 </div>
 
 <canvas id="hist"></canvas>
+<canvas id="calib" style="display: none;"></canvas>
+<canvas id="errhist" style="display: none;"></canvas>
 
 <div class="stats">
   <span>Events: <b id="totalCount">0</b></span>
@@ -179,7 +201,12 @@
   changing taps clears the histogram · dashed amber line = T_clk/tp (end of sub-clock range),
   green line = where the next recorded edge will land ·
   with trigger logic on, only the first pulser edge after each trigger is recorded ·
-  with trigger window on, that edge must arrive within T_window after the trigger
+  with trigger window on, that edge must arrive within T_window after the trigger ·
+  the calib. curve is the normalized cumulative sum of the box diagram × T_clk ·
+  the Δt hist. shows t_meas − t_exact for the last "buffer" events ·
+  changing the buffer size or pressing "Clear buffer" empties it ·
+  the infinite buffer grows until RAM runs out ·
+  the Δt range sets a fixed, zero-centered x axis (default ±1 ns)
 </div>
 
 <script>
@@ -201,8 +228,81 @@ const plotL = M.left, plotR = W - M.right;
 const plotT = M.top,  plotB = H - M.bottom;
 const plotW = plotR - plotL, plotH = plotB - plotT;
 
+/* ---------------- Calibration-curve canvas ---------------- */
+const CW = 920, CH = 260;
+const CM = { top: 14, right: 18, bottom: 36, left: 56 };
+const calibCanvas = document.getElementById("calib");
+const cctx = calibCanvas.getContext("2d");
+calibCanvas.width = CW * dpr;
+calibCanvas.height = CH * dpr;
+calibCanvas.style.width = CW + "px";
+calibCanvas.style.height = CH + "px";
+cctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+const cL = CM.left, cR = CW - CM.right;
+const cT = CM.top,  cB = CH - CM.bottom;
+const cW = cR - cL, cH = cB - cT;
+let calibShown = false;
+
+/* ---------------- Δt (measured vs exact) histogram canvas ---------------- */
+const EW = 920, EH = 260;
+const EM = { top: 14, right: 18, bottom: 36, left: 56 };
+const errCanvas = document.getElementById("errhist");
+const ectx = errCanvas.getContext("2d");
+errCanvas.width = EW * dpr;
+errCanvas.height = EH * dpr;
+errCanvas.style.width = EW + "px";
+errCanvas.style.height = EH + "px";
+ectx.setTransform(dpr, 0, 0, dpr, 0, 0);
+const eL = EM.left, eR = EW - EM.right;
+const eT = EM.top,  eB = EH - EM.bottom;
+const eW = eR - eL, eH = eB - eT;
+let errShown = false;
+
+/* ring buffer of the last errN recorded events: box + arrival phase */
+let errN = 100000;      // = DEFAULTS.errN, adjustable (see setErrN)
+let errBox   = new Int32Array(errN);
+let errPhase = new Float32Array(errN);
+let errDiffs = new Float64Array(errN);
+let errHead = 0, errLen = 0;
+let infiniteBuf = false;  // grow the buffer instead of wrapping
+let errDirty = true;      // recompute Δt stats when new data arrived
+let errRangeNs = 1.0;     // fixed, zero-centered x axis half-range, ns
+const ERR_BINS = 150;
+let errBins = new Float64Array(ERR_BINS);
+let errMaxCount = 0;
+let errMean = 0, errStd = 0;
+let preffArr = null;   // prefix sums of counts[], rebuilt each frame
+
+function pushErr(box, phase) {
+  if (errLen >= errN && infiniteBuf) growErr();
+  errBox[errHead] = box;
+  errPhase[errHead] = phase;
+  errHead = (errHead + 1) % errN;
+  if (errLen < errN) errLen++;
+  errDirty = true;
+}
+function clearErr() { errHead = 0; errLen = 0; errMaxCount = 0; errDirty = true; }
+
+/* compact the ring and double the capacity (infinite buffer mode) */
+function growErr() {
+  const newN = errN * 2;
+  const nb = new Int32Array(newN);
+  const np = new Float32Array(newN);
+  const start = (errHead - errLen + errN) % errN;
+  for (let k = 0; k < errLen; k++) {
+    const idx = (start + k) % errN;
+    nb[k] = errBox[idx];
+    np[k] = errPhase[idx];
+  }
+  errN = newN;
+  errBox = nb;
+  errPhase = np;
+  errDiffs = new Float64Array(newN);
+  errHead = errLen;   // data now compacted in [0, errLen)
+}
+
 /* ---------------- Defaults & state ---------------- */
-const DEFAULTS = { nTaps: 500, tp: 20, fTDC: 150, fPulser: 10001.1, fTrigger: 1500, twinNs: 1000 };
+const DEFAULTS = { nTaps: 500, tp: 20, fTDC: 150, fPulser: 10001.1, fTrigger: 1500, twinNs: 1000, errN: 100000, errRangeNs: 1 };
 
 let nTaps   = DEFAULTS.nTaps;    // number of delay elements
 let tp      = DEFAULTS.tp;       // ps per element
@@ -295,7 +395,7 @@ function advance(dtSim) {
         total++;
         const box = boxForPhase(pulsePhase);
         if (box < 0 || box >= nTaps) overflow++;
-        else { counts[box]++; lastBox = box; }
+        else { counts[box]++; lastBox = box; pushErr(box, pulsePhase); }
       } else {
         ignored++;
       }
@@ -317,6 +417,7 @@ function resetSim() {
   simTime = 0;
   lastBox = null;
   ignored = 0;
+  clearErr();
 }
 
 /* ---------------- Drawing helpers ---------------- */
@@ -501,6 +602,224 @@ function draw() {
   ctx.fillText("events", plotL - 8, plotT - 14);
 }
 
+/* Calibration curve: y(tap) = T_clk * (normalized cumulative sum up to that tap).
+   x axis: tap index (as in the box diagram); y axis: 0 .. 1/F_TDC. */
+function drawCalib() {
+  const d = derived();
+  const TclkNs = d.Tclk * 1e9;
+  cctx.clearRect(0, 0, CW, CH);
+
+  /* per-screen-column sums, then cumulative */
+  const colSum = new Float64Array(cW);
+  for (let i = 0; i < nTaps; i++) {
+    const c = counts[i];
+    if (!c) continue;
+    colSum[Math.min(cW - 1, Math.floor(i * cW / nTaps))] += c;
+  }
+
+  /* y grid + ticks (0 .. T_clk) */
+  cctx.font = "11px system-ui, sans-serif";
+  cctx.textAlign = "right";
+  cctx.textBaseline = "middle";
+  const ySteps = 4;
+  for (let i = 0; i <= ySteps; i++) {
+    const frac = i / ySteps;
+    const y = cB - frac * cH;
+    cctx.strokeStyle = "rgba(148,163,184,.15)";
+    cctx.beginPath();
+    cctx.moveTo(cL, y);
+    cctx.lineTo(cR, y);
+    cctx.stroke();
+    cctx.fillStyle = "#94a3b8";
+    cctx.fillText((TclkNs * frac).toFixed(2), cL - 8, y);
+  }
+
+  /* ideal reference: linear up to the sub-clock range, then flat */
+  cctx.strokeStyle = "rgba(226,232,240,.5)";
+  cctx.setLineDash([5, 4]);
+  cctx.beginPath();
+  for (let x = 0; x < cW; x++) {
+    const tapsHere = (x + 1) / cW * nTaps;
+    const yIdeal = Math.min(tapsHere / d.tapsPerCycle, 1);
+    const y = cB - yIdeal * cH;
+    if (x === 0) cctx.moveTo(cL + x + 0.5, y);
+    else cctx.lineTo(cL + x + 0.5, y);
+  }
+  cctx.stroke();
+  cctx.setLineDash([]);
+  cctx.fillStyle = "rgba(226,232,240,.7)";
+  cctx.font = "10px system-ui, sans-serif";
+  cctx.textAlign = "left";
+  cctx.textBaseline = "bottom";
+  cctx.fillText("ideal (linear)", cL + 5, cB - Math.min(0.9, nTaps / d.tapsPerCycle) * cH - 4);
+
+  /* the calibration curve itself */
+  if (total > 0) {
+    let acc = 0;
+    cctx.strokeStyle = "rgba(56,189,248,.95)";
+    cctx.lineWidth = 2;
+    cctx.beginPath();
+    for (let x = 0; x < cW; x++) {
+      acc += colSum[x];
+      const y = cB - (acc / total) * cH;
+      if (x === 0) cctx.moveTo(cL + x + 0.5, y);
+      else cctx.lineTo(cL + x + 0.5, y);
+    }
+    cctx.stroke();
+    cctx.lineWidth = 1;
+  }
+
+  /* x axis */
+  cctx.strokeStyle = "rgba(148,163,184,.4)";
+  cctx.beginPath();
+  cctx.moveTo(cL, cB);
+  cctx.lineTo(cR, cB);
+  cctx.stroke();
+  cctx.fillStyle = "#94a3b8";
+  cctx.font = "11px system-ui, sans-serif";
+  cctx.textAlign = "center";
+  cctx.textBaseline = "top";
+  const stepX = niceStep(nTaps / 8);
+  for (let v = 0; v < nTaps; v += stepX) {
+    const x = cL + v / nTaps * cW;
+    cctx.beginPath();
+    cctx.moveTo(x, cB);
+    cctx.lineTo(x, cB + 4);
+    cctx.stroke();
+    cctx.fillText(fmt(v), x, cB + 8);
+  }
+  if (nTaps - Math.floor((nTaps - 1) / stepX) * stepX > stepX * 0.5) {
+    cctx.fillText(fmt(nTaps), cR, cB + 8);
+  }
+  cctx.textAlign = "left";
+  cctx.fillText("tap index", cL, cB + 22);
+  cctx.textAlign = "right";
+  cctx.textBaseline = "alphabetic";
+  cctx.fillText("offset time [ns]", cL - 8, cT - 2);
+}
+
+/* Rebuild the Δt histogram from the event ring buffer, using the CURRENT calib curve.
+   t_meas  = T_clk * (C(box) - 0.5*counts[box]) / total   (calib evaluated at box center)
+   t_exact = T_clk * (1 - phase)                          (edge arrival → snapshot edge) */
+function computeErrHist() {
+  errBins.fill(0);
+  errMaxCount = 0;
+  if (errLen === 0 || total === 0) return;
+  if (!preffArr || preffArr.length !== nTaps + 1) preffArr = new Float64Array(nTaps + 1);
+  const d = derived();
+  const Tclk = d.Tclk;
+  preffArr[0] = 0;
+  for (let i = 0; i < nTaps; i++) preffArr[i + 1] = preffArr[i] + counts[i];
+  const Rps = errRangeNs * 1000;            // fixed half-range, ps
+  const start = (errHead - errLen + errN) % errN;
+  let sum = 0;
+  for (let k = 0; k < errLen; k++) {
+    const idx = (start + k) % errN;
+    const b = errBox[idx], ph = errPhase[idx];
+    const tMeas  = Tclk * (preffArr[b + 1] - 0.5 * counts[b]) / total;
+    const tExact = Tclk * (1 - ph);
+    const diff = (tMeas - tExact) * 1e12;   // ps
+    errDiffs[k] = diff;
+    sum += diff;
+    if (diff >= -Rps && diff <= Rps) {      // out-of-range: not shown, but counted in μ/σ
+      let bi = Math.floor((diff + Rps) / (2 * Rps) * ERR_BINS);
+      if (bi >= ERR_BINS) bi = ERR_BINS - 1;
+      errBins[bi]++;
+    }
+  }
+  for (let i = 0; i < ERR_BINS; i++) if (errBins[i] > errMaxCount) errMaxCount = errBins[i];
+  const mean = sum / errLen;
+  let ss = 0;
+  for (let k = 0; k < errLen; k++) { const dd = errDiffs[k] - mean; ss += dd * dd; }
+  errMean = mean;
+  errStd = Math.sqrt(ss / errLen);
+}
+
+function fmtPs(v) {
+  const a = Math.abs(v);
+  if (a >= 1000) return (v / 1000).toFixed(3) + " ns";
+  return v.toFixed(2) + " ps";
+}
+
+function drawErr() {
+  ectx.clearRect(0, 0, EW, EH);
+  const yMax = niceCeil(errMaxCount * 1.05);
+
+  /* y grid + ticks */
+  ectx.font = "11px system-ui, sans-serif";
+  ectx.textAlign = "right";
+  ectx.textBaseline = "middle";
+  const ySteps = 4;
+  for (let i = 0; i <= ySteps; i++) {
+    const val = (yMax / ySteps) * i;
+    const y = eB - (val / yMax) * eH;
+    ectx.strokeStyle = "rgba(148,163,184,.15)";
+    ectx.beginPath();
+    ectx.moveTo(eL, y);
+    ectx.lineTo(eR, y);
+    ectx.stroke();
+    ectx.fillStyle = "#94a3b8";
+    ectx.fillText(fmt(val), eL - 8, y);
+  }
+
+  /* bars */
+  if (errMaxCount > 0) {
+    const bw = eW / ERR_BINS;
+    ectx.fillStyle = "rgba(245,158,11,.8)";
+    for (let i = 0; i < ERR_BINS; i++) {
+      const c = errBins[i];
+      if (c === 0) continue;
+      const h = (c / yMax) * eH;
+      ectx.fillRect(eL + i * bw, eB - h, Math.max(1, bw - (bw > 3 ? 1 : 0)), h);
+    }
+  }
+
+  /* stats: mean, std dev, sample count */
+  if (errLen > 0) {
+    ectx.fillStyle = "rgba(148,163,184,.9)";
+    ectx.font = "11px system-ui, sans-serif";
+    ectx.textAlign = "left";
+    ectx.textBaseline = "top";
+    ectx.fillText("μ = " + fmtPs(errMean) + " · σ = " + fmtPs(errStd) + " · N = " + errLen.toLocaleString(), eL + 8, eT + 6);
+  }
+
+  /* zero line (always in the middle) */
+  const x0 = eL + eW / 2;
+  ectx.strokeStyle = "rgba(226,232,240,.6)";
+  ectx.setLineDash([4, 3]);
+  ectx.beginPath();
+  ectx.moveTo(x0, eT);
+  ectx.lineTo(x0, eB);
+  ectx.stroke();
+  ectx.setLineDash([]);
+
+  /* x axis + ticks (fixed range, centered on 0) */
+  ectx.strokeStyle = "rgba(148,163,184,.4)";
+  ectx.beginPath();
+  ectx.moveTo(eL, eB);
+  ectx.lineTo(eR, eB);
+  ectx.stroke();
+  ectx.fillStyle = "#94a3b8";
+  ectx.font = "11px system-ui, sans-serif";
+  ectx.textAlign = "center";
+  ectx.textBaseline = "top";
+  const useNs = errRangeNs >= 1;
+  const Rdisp = useNs ? errRangeNs : errRangeNs * 1000;   // display unit: ns or ps
+  const stepX = niceStep((2 * Rdisp) / 8);
+  const v0 = Math.ceil(-Rdisp / stepX) * stepX;
+  for (let v = v0; v < Rdisp; v += stepX) {
+    const x = eL + (v + Rdisp) / (2 * Rdisp) * eW;
+    ectx.beginPath();
+    ectx.moveTo(x, eB);
+    ectx.lineTo(x, eB + 4);
+    ectx.stroke();
+    ectx.fillText(fmt(v), x, eB + 8);
+  }
+  ectx.fillText("Δt = t_meas − t_exact [" + (useNs ? "ns" : "ps") + "]", eL + eW / 2, eB + 22);
+  ectx.textAlign = "right";
+  ectx.fillText("events", eL - 8, eT - 12);
+}
+
 /* ---------------- Readouts ---------------- */
 const totalCountEl = document.getElementById("totalCount");
 const ignCountEl   = document.getElementById("ignCount");
@@ -545,6 +864,11 @@ function frame(t) {
   }
   lastT = t;
   draw();
+  if (calibShown) drawCalib();
+  if (errShown) {
+    if (errDirty) { computeErrHist(); errDirty = false; }
+    drawErr();
+  }
   updateReadouts();
   requestAnimationFrame(frame);
 }
@@ -554,6 +878,8 @@ requestAnimationFrame(frame);
 const startBtn   = document.getElementById("startBtn");
 const pauseBtn   = document.getElementById("pauseBtn");
 const resetBtn   = document.getElementById("resetBtn");
+const calibBtn   = document.getElementById("calibBtn");
+const errBtn     = document.getElementById("errBtn");
 const defaultsBtn= document.getElementById("defaultsBtn");
 const tapSlider  = document.getElementById("tapSlider");
 const tapNum     = document.getElementById("tapNum");
@@ -569,6 +895,12 @@ const trigChk       = document.getElementById("trigChk");
 const winChk        = document.getElementById("winChk");
 const twinSlider    = document.getElementById("twinSlider");
 const twinNum       = document.getElementById("twinNum");
+const errnSlider    = document.getElementById("errnSlider");
+const errnNum       = document.getElementById("errnNum");
+const infChk        = document.getElementById("infChk");
+const clrBufBtn     = document.getElementById("clrBufBtn");
+const errrSlider    = document.getElementById("errrSlider");
+const errrNum       = document.getElementById("errrNum");
 
 function setState(s) {
   state = s;
@@ -592,6 +924,7 @@ function setTaps(v) {
   counts = new Float64Array(v);
   total = 0;
   overflow = 0;
+  clearErr();
 }
 function setTp(v) {
   tp = Math.min(100, Math.max(1, v));
@@ -621,6 +954,24 @@ function setTwin(v) {
   twinSlider.value = r;
   twinNum.value = r;
 }
+function setErrN(v) {
+  v = Math.min(1000000, Math.max(1000, Math.round(v)));
+  if (v === errN) return;
+  errN = v;
+  errBox = new Int32Array(errN);
+  errPhase = new Float32Array(errN);
+  errDiffs = new Float64Array(errN);
+  clearErr(); // ring geometry changed; old history no longer valid
+  errnSlider.value = v;
+  errnNum.value = v;
+}
+function setErrRange(v) {
+  errRangeNs = Math.min(100, Math.max(0.01, v));
+  const r = Math.round(errRangeNs * 1e6) / 1e6;
+  errrSlider.value = r;
+  errrNum.value = r;
+  errDirty = true;   // re-binning into the fixed range
+}
 function updateTrigControls() {
   winChk.disabled = !trigEnabled;
   twinSlider.disabled = !trigEnabled || !windowOn;
@@ -638,6 +989,8 @@ function resetToDefaults() {
   winChk.checked = false;
   windowOn = false;
   setTwin(DEFAULTS.twinNs);
+  setErrN(DEFAULTS.errN);
+  setErrRange(DEFAULTS.errRangeNs);
   updateTrigControls();
   resetSim();
   setState("idle");
@@ -649,6 +1002,16 @@ pauseBtn.addEventListener("click", () => {
   else if (state === "paused") setState("running");
 });
 resetBtn.addEventListener("click", resetSim);
+calibBtn.addEventListener("click", () => {
+  calibShown = !calibShown;
+  calibCanvas.style.display = calibShown ? "" : "none";
+  calibBtn.textContent = calibShown ? "Hide calib. curve" : "Calculate calib. curve";
+});
+errBtn.addEventListener("click", () => {
+  errShown = !errShown;
+  errCanvas.style.display = errShown ? "" : "none";
+  errBtn.textContent = errShown ? "Hide Δt hist." : "Calculate Δt hist.";
+});
 defaultsBtn.addEventListener("click", resetToDefaults);
 
 tapSlider.addEventListener("input",     () => { tapNum.value = tapSlider.value; setTaps(+tapSlider.value); });
@@ -665,6 +1028,12 @@ trigChk.addEventListener("change",      () => { trigEnabled = trigChk.checked; u
 winChk.addEventListener("change",       () => { windowOn = winChk.checked; updateTrigControls(); });
 twinSlider.addEventListener("input",    () => { twinNum.value = twinSlider.value; setTwin(+twinSlider.value); });
 twinNum.addEventListener("change",      () => setTwin(+twinNum.value || DEFAULTS.twinNs));
+errnSlider.addEventListener("input",    () => { errnNum.value = errnSlider.value; setErrN(+errnSlider.value); });
+errnNum.addEventListener("change",      () => setErrN(+errnNum.value || DEFAULTS.errN));
+infChk.addEventListener("change",       () => { infiniteBuf = infChk.checked; });
+clrBufBtn.addEventListener("click",     clearErr);
+errrSlider.addEventListener("input",    () => { errrNum.value = errrSlider.value; setErrRange(+errrSlider.value); });
+errrNum.addEventListener("change",      () => setErrRange(+errrNum.value || DEFAULTS.errRangeNs));
 updateTrigControls();
 
 window.addEventListener("keydown", (e) => {

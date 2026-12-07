@@ -56,12 +56,36 @@ No dependencies, no build step — just open [`tdc.html`](tdc.html) in a browser
 | Trigger logic | on/off | off |
 | Trigger window | on/off (needs trigger logic) | off |
 | `T_window` | 1 ns – 1 ms (6-decimal text box) | 1000 ns |
+| `buffer` | 1k – 1M events (Δt event ring buffer) | 100,000 |
+| Infinite buffer | on/off — grows (doubling) instead of wrapping | off |
+| `Δt range` | 0.01 – 100 ns (± half-range of the fixed, zero-centered Δt x axis) | 1 ns |
 
 Every parameter is adjustable live while the simulation runs. Sliders give coarse
 control, the text boxes accept 6 decimal places for precise values.
 
 - **Start / Pause (→ Continue) / Reset** — control the simulation; Reset clears the
   histogram.
+- **Calculate calib. curve / Hide calib. curve** — toggles a second plot below the box
+  diagram: the **calibration curve**, i.e. the normalized cumulative sum of the box
+  diagram multiplied by T_clk = 1/F_TDC. The x axis is the tap index (as in the box
+  diagram), the y axis runs from 0 to 1/F_TDC — the time period the delay chain
+  bridges. The curve updates live while the simulation runs; a dashed line shows the
+  ideal (linear) calibration for comparison.
+- **Calculate Δt hist. / Hide Δt hist.** — toggles a third plot: a histogram of the
+  timing error **Δt = t_meas − t_exact**, where t_meas is the time reconstructed from
+  the (current) calibration curve for the event's box and t_exact is the true time of
+  the pulser edge (arrival → snapshot clock edge). The last `buffer` recorded events
+  (ring buffer, size 1k–1M, adjustable; changing the size clears the buffer) are
+  used. The "Clear buffer" button empties it at any time; with the "Infinite buffer"
+  checkbox, the buffer doubles in size whenever it fills (until RAM runs out) instead
+  of discarding the oldest events. The x axis is fixed and always centered on Δt = 0,
+  spanning ±"Δt range" (default ±1 ns; axis unit switches to ps below 1 ns).
+  Events outside the range do not appear in the bars but still count into μ/σ/N. The
+  plot shows the mean μ, the standard deviation σ, and the sample count N.
+  For an ideal TDC this converges to a flat distribution of width tp — the pure
+  quantization error (σ ≈ tp/√12 ≈ 0.29·tp); while the box diagram is still filling,
+  the imperfect calibration curve makes the spread wider, and you can watch it
+  collapse as the calibration converges.
 - **Reset to defaults** — restores all parameters, clears the histogram, and stops.
 - Keyboard: `Space` = start/pause, `R` = reset.
 
@@ -82,6 +106,10 @@ control, the text boxes accept 6 decimal places for precise values.
 ## Notes
 
 - The simulation runs in **real time** and is fully deterministic (no noise) — this
-  is an ideal TDC, so a perfect box diagram fills uniformly.
+  is an ideal TDC, so a perfect box diagram fills uniformly, and the calibration
+  curve is a straight line (up to the sub-clock range T_clk/tp) that flattens off.
+- The calibration curve is the TDC transfer function: it maps a tap index to the
+  time offset that tap corresponds to. Deviations from linearity in a real TDC show
+  up directly here.
 - It is an educational/verification mock-up, not a cycle-accurate hardware model:
   setup/hold, metastability and routing effects are not modeled.
