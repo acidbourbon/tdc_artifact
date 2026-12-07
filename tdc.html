@@ -55,6 +55,7 @@
     font-size: .85rem;
   }
   input[type="number"].wide { width: 158px; }
+  input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); }
   input[type="number"]:focus, input[type="range"]:focus {
     outline: 1px solid var(--accent);
     outline-offset: 1px;
@@ -129,8 +130,18 @@
   </div>
   <div class="ctl">
     <label for="fPulserSlider">F_pulser</label>
-    <input type="range" id="fPulserSlider" min="0.1" max="2000" step="0.001" value="1001.1">
-    <input type="number" id="fPulserNum" class="wide" min="0.1" max="2000" step="0.000001" value="1001.1">
+    <input type="range" id="fPulserSlider" min="0.1" max="200000" step="0.001" value="1001.1">
+    <input type="number" id="fPulserNum" class="wide" min="0.1" max="200000" step="0.000001" value="1001.1">
+    <span class="unit">Hz</span>
+  </div>
+  <div class="ctl">
+    <input type="checkbox" id="trigChk">
+    <label for="trigChk">Trigger logic</label>
+  </div>
+  <div class="ctl">
+    <label for="fTrigSlider">F_trigger</label>
+    <input type="range" id="fTrigSlider" min="1" max="200000" step="0.001" value="100">
+    <input type="number" id="fTrigNum" class="wide" min="1" max="200000" step="0.000001" value="100">
     <span class="unit">Hz</span>
   </div>
   <div class="break"></div>
@@ -146,6 +157,7 @@
 
 <div class="stats">
   <span>Events: <b id="totalCount">0</b></span>
+  <span>Ignored: <b id="ignCount">0</b></span>
   <span>Overflow: <b id="overCount">0</b></span>
   <span>Next edge → tap: <b id="nextTap">–</b></span>
   <span>Walk: <b id="walkRate">–</b></span>
@@ -154,7 +166,8 @@
 <div class="hint">
   Space = start / pause, R = reset · all parameters are live-adjustable ·
   changing taps clears the histogram · dashed amber line = T_clk/tp (end of sub-clock range),
-  green line = where the next edge will land
+  green line = where the next recorded edge will land ·
+  with trigger logic on, only the first pulser edge after each trigger is recorded
 </div>
 
 <script>
@@ -177,18 +190,23 @@ const plotT = M.top,  plotB = H - M.bottom;
 const plotW = plotR - plotL, plotH = plotB - plotT;
 
 /* ---------------- Defaults & state ---------------- */
-const DEFAULTS = { nTaps: 500, tp: 20, fTDC: 150, fPulser: 1001.1 };
+const DEFAULTS = { nTaps: 500, tp: 20, fTDC: 150, fPulser: 1001.1, fTrigger: 100 };
 
 let nTaps   = DEFAULTS.nTaps;    // number of delay elements
 let tp      = DEFAULTS.tp;       // ps per element
 let fTDC    = DEFAULTS.fTDC;     // MHz
 let fPulser = DEFAULTS.fPulser;  // Hz
+let fTrigger= DEFAULTS.fTrigger; // Hz
 
 let counts = new Float64Array(nTaps);
 let total = 0;
 let overflow = 0;
+let ignored = 0;                 // pulser edges discarded by trigger gating
 let pulsePhase = 0;   // edge phase within the current TDC cycle, in cycles [0,1)
 let nextPulseAt = 0;  // sim time of next pulser edge
+let nextTrigAt  = 0;  // sim time of next trigger (on the TDC clock grid)
+let trigEnabled = false;
+let armed = false;    // trigger fired, waiting for the next pulser edge
 let simTime = 0;
 let lastBox = null;
 let state = "idle";    // idle | running | paused
@@ -202,13 +220,15 @@ function derived() {
   const tapsPerCycle = TclkPs / tp;              // taps that fit in one TDC cycle
   const cycPerPulse = fTDC * 1e6 / fPulser;      // TDC cycles between pulses
   const frac = cycPerPulse - Math.floor(cycPerPulse);
+  const trigPeriod = Math.max(1, Math.round(fTDC * 1e6 / fTrigger)); // trigger period, in TDC cycles
+  const fTrigReal = fTDC * 1e6 / trigPeriod;     // realized trigger frequency
   const activeEnd = Math.min(nTaps - 1, Math.floor(tapsPerCycle)); // last reachable tap
   const overflowFrac = tapsPerCycle > nTaps ? 1 - nTaps / tapsPerCycle : 0;
   const stepTaps = frac * tapsPerCycle;          // box drift per pulse
   const sweepPulses = stepTaps > 1e-9 ? (activeEnd + 1) / stepTaps : Infinity;
   const sweepTime = sweepPulses / fPulser;       // sim seconds for a full walk
   return { Tclk, TclkPs, chainPs, tapsPerCycle, cycPerPulse, frac, activeEnd,
-           overflowFrac, stepTaps, sweepTime };
+           overflowFrac, stepTaps, sweepTime, trigPeriod, fTrigReal };
 }
 
 /* Box for a pulse with the current phase:
@@ -218,19 +238,44 @@ function boxForPhase(phase) {
   return Math.floor(d.tapsPerCycle * (1 - phase));
 }
 
+/* Box where the next RECORDED edge will land (trigger-aware). */
+function nextRecordedBox() {
+  if (!trigEnabled || armed) return boxForPhase(pulsePhase);
+  const d = derived();
+  const Tp = 1 / fPulser;
+  if (nextPulseAt >= nextTrigAt) return boxForPhase(pulsePhase); // next pulse arrives at/after trigger
+  const j = Math.floor((nextTrigAt - nextPulseAt) / Tp) + 1;     // pulses skipped until after the trigger
+  return boxForPhase((pulsePhase + j * d.frac) % 1);
+}
+
 /* ---------------- Simulation step ---------------- */
 function advance(dtSim) {
   const d = derived();
   const Tp = 1 / fPulser;
+  const Ttrig = d.trigPeriod * d.Tclk;
   simTime += dtSim;
   let guard = 0;
-  while (nextPulseAt <= simTime && guard++ < 200000) {
-    total++;
-    const box = boxForPhase(pulsePhase);
-    if (box < 0 || box >= nTaps) overflow++;
-    else { counts[box]++; lastBox = box; }
-    pulsePhase = (pulsePhase + d.frac) % 1;
-    nextPulseAt += Tp;
+  while (guard++ < 200000) {
+    if (nextTrigAt <= nextPulseAt) {
+      if (nextTrigAt > simTime) break;
+      // trigger pulse (on the TDC clock grid); free-running, arms the recorder if enabled
+      if (trigEnabled) armed = true;
+      nextTrigAt += Ttrig;
+    } else {
+      if (nextPulseAt > simTime) break;
+      // pulser edge
+      if (!trigEnabled || armed) {
+        total++;
+        const box = boxForPhase(pulsePhase);
+        if (box < 0 || box >= nTaps) overflow++;
+        else { counts[box]++; lastBox = box; }
+      } else {
+        ignored++;
+      }
+      if (armed) armed = false;
+      pulsePhase = (pulsePhase + d.frac) % 1;
+      nextPulseAt += Tp;
+    }
   }
 }
 
@@ -240,8 +285,11 @@ function resetSim() {
   overflow = 0;
   pulsePhase = 0;
   nextPulseAt = 0;
+  nextTrigAt = 0;
+  armed = false;
   simTime = 0;
   lastBox = null;
+  ignored = 0;
 }
 
 /* ---------------- Drawing helpers ---------------- */
@@ -377,8 +425,8 @@ function draw() {
     ctx.stroke();
   }
 
-  /* next-edge (walk position) marker */
-  const nextBox = boxForPhase(pulsePhase);
+  /* next recorded-edge marker (trigger-aware) */
+  const nextBox = nextRecordedBox();
   const nb = Math.max(0, Math.min(nTaps - 1, nextBox));
   const xNext = plotL + (nb + 0.5) / nTaps * plotW;
   ctx.strokeStyle = "rgba(34,197,94,.9)";
@@ -426,6 +474,7 @@ function draw() {
 
 /* ---------------- Readouts ---------------- */
 const totalCountEl = document.getElementById("totalCount");
+const ignCountEl   = document.getElementById("ignCount");
 const overCountEl  = document.getElementById("overCount");
 const nextTapEl    = document.getElementById("nextTap");
 const walkRateEl   = document.getElementById("walkRate");
@@ -434,9 +483,10 @@ const infoLineEl   = document.getElementById("infoLine");
 function updateReadouts() {
   const d = derived();
   totalCountEl.textContent = total.toLocaleString();
+  ignCountEl.textContent = ignored.toLocaleString();
   overCountEl.textContent = overflow.toLocaleString();
   overCountEl.className = overflow > 0 ? "warn" : "";
-  const nb = boxForPhase(pulsePhase);
+  const nb = nextRecordedBox();
   nextTapEl.textContent = (nb < 0 || nb >= nTaps) ? "overflow" : String(nb);
   nextTapEl.className = (nb < 0 || nb >= nTaps) ? "warn" : "";
   walkRateEl.textContent = d.stepTaps > 1e-9 ? d.stepTaps.toFixed(3) + " taps/pulse" : "stationary (commensurate)";
@@ -447,7 +497,9 @@ function updateReadouts() {
     "taps·tp = " + (d.chainPs >= 1000 ? (d.chainPs / 1000).toFixed(3) + " ns" : d.chainPs.toFixed(1) + " ps") + " · " +
     "T_clk/tp = " + d.tapsPerCycle.toFixed(2) + " taps · " +
     "Δt = " + Math.floor(d.cycPerPulse).toLocaleString() + " cycles + " + subOffStr + " · " +
-    "full walk ≈ " + fmtTime(d.sweepTime) +
+    "full walk ≈ " + fmtTime(d.sweepTime) + " · " +
+    "trigger = " + d.trigPeriod.toLocaleString() + " cycles (real " + d.fTrigReal.toFixed(4) + " Hz" +
+    (trigEnabled ? ", gating on" : ", gating off") + ")" +
     (d.overflowFrac > 0 ? " · " + (d.overflowFrac * 100).toFixed(1) + "% of events overflow (chain < T_clk)" : "");
 }
 
@@ -477,6 +529,9 @@ const fTdcSlider = document.getElementById("fTdcSlider");
 const fTdcNum    = document.getElementById("fTdcNum");
 const fPulserSlider = document.getElementById("fPulserSlider");
 const fPulserNum    = document.getElementById("fPulserNum");
+const fTrigSlider   = document.getElementById("fTrigSlider");
+const fTrigNum      = document.getElementById("fTrigNum");
+const trigChk       = document.getElementById("trigChk");
 
 function setState(s) {
   state = s;
@@ -512,10 +567,16 @@ function setFTDC(v) {
   fTdcNum.value = fTDC;
 }
 function setFPulser(v) {
-  fPulser = Math.min(2000, Math.max(0.1, v));
+  fPulser = Math.min(200000, Math.max(0.1, v));
   const r = Math.round(fPulser * 1e6) / 1e6;
   fPulserSlider.value = r;
   fPulserNum.value = r;
+}
+function setFTrigger(v) {
+  fTrigger = Math.min(200000, Math.max(1, v));
+  const r = Math.round(fTrigger * 1e6) / 1e6;
+  fTrigSlider.value = r;
+  fTrigNum.value = r;
 }
 
 function resetToDefaults() {
@@ -523,6 +584,9 @@ function resetToDefaults() {
   setTp(DEFAULTS.tp);
   setFTDC(DEFAULTS.fTDC);
   setFPulser(DEFAULTS.fPulser);
+  setFTrigger(DEFAULTS.fTrigger);
+  trigChk.checked = false;
+  trigEnabled = false;
   resetSim();
   setState("idle");
 }
@@ -543,6 +607,9 @@ fTdcSlider.addEventListener("input",    () => { fTdcNum.value = fTdcSlider.value
 fTdcNum.addEventListener("change",      () => setFTDC(+fTdcNum.value || DEFAULTS.fTDC));
 fPulserSlider.addEventListener("input", () => { fPulserNum.value = fPulserSlider.value; setFPulser(+fPulserSlider.value); });
 fPulserNum.addEventListener("change",   () => setFPulser(+fPulserNum.value || DEFAULTS.fPulser));
+fTrigSlider.addEventListener("input",   () => { fTrigNum.value = fTrigSlider.value; setFTrigger(+fTrigSlider.value); });
+fTrigNum.addEventListener("change",     () => setFTrigger(+fTrigNum.value || DEFAULTS.fTrigger));
+trigChk.addEventListener("change",      () => { trigEnabled = trigChk.checked; });
 
 window.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT") return;
