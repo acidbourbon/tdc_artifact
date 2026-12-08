@@ -76,6 +76,17 @@
     min-width: 96px;
     transition: filter .15s, opacity .15s;
   }
+  select {
+    font: inherit;
+    font-size: .9rem;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    cursor: pointer;
+  }
+  select:focus { outline: 1px solid var(--accent); outline-offset: 1px; }
   button:hover:not(:disabled) { filter: brightness(1.12); }
   button:disabled { opacity: .35; cursor: default; }
   input:disabled { opacity: .35; cursor: default; }
@@ -180,6 +191,14 @@
   </div>
   <div class="break"></div>
   <div class="btns">
+    <select id="presetSel" title="Load a preset parameter set">
+      <option value="" disabled selected>presets…</option>
+      <option value="default">Default parameters</option>
+      <option value="wobble">Wobble</option>
+      <option value="60ps">60ps</option>
+      <option value="3 towers">3 towers</option>
+      <option value="2 towers">2 towers</option>
+    </select>
     <button id="startBtn">Start</button>
     <button id="pauseBtn" disabled>Pause</button>
     <button id="resetBtn">Reset</button>
@@ -1055,6 +1074,51 @@ pauseBtn.addEventListener("click", () => {
   if (state === "running") setState("paused");
   else if (state === "paused") setState("running");
 });
+/* ---------------- Presets ---------------- */
+const presetSel = document.getElementById("presetSel");
+const PRESETS = {
+  default: { nTaps: DEFAULTS.nTaps, tp: DEFAULTS.tp, devMax: DEFAULTS.devMax,
+             fTDC: DEFAULTS.fTDC, fPulser: DEFAULTS.fPulser, fTrigger: DEFAULTS.fTrigger,
+             trigEnabled: false, windowOn: false, twinNs: DEFAULTS.twinNs,
+             errN: DEFAULTS.errN, errRangeNs: DEFAULTS.errRangeNs },
+  wobble: { nTaps: 500, tp: 20, devMax: 15, fTDC: 150, fPulser: 10001.1, fTrigger: 1299.8,
+            trigEnabled: true, windowOn: false, twinNs: 1000,
+            errN: 100000, errRangeNs: 1 },
+  "60ps": { nTaps: 500, tp: 20, devMax: 15, fTDC: 150, fPulser: 10001.1, fTrigger: 200,
+            trigEnabled: true, windowOn: false, twinNs: 1000,
+            errN: 100000, errRangeNs: 1 },
+  "3 towers": { nTaps: 500, tp: 20, devMax: 0, fTDC: 150, fPulser: 15001.1, fTrigger: 1500,
+            trigEnabled: true, windowOn: false, twinNs: 1000,
+            errN: 100000, errRangeNs: 1 },
+  "2 towers": { nTaps: 500, tp: 20, devMax: 0, fTDC: 150, fPulser: 15001.1, fTrigger: 2000,
+            trigEnabled: true, windowOn: false, twinNs: 1000,
+            errN: 100000, errRangeNs: 1 },
+};
+function applyPreset(name) {
+  const p = PRESETS[name];
+  if (!p) return;
+  setTaps(p.nTaps);
+  setTp(p.tp);
+  setDevMax(p.devMax);
+  setFTDC(p.fTDC);
+  setFPulser(p.fPulser);
+  setFTrigger(p.fTrigger);
+  trigChk.checked = p.trigEnabled;
+  trigEnabled = p.trigEnabled;
+  winChk.checked = p.windowOn;
+  windowOn = p.windowOn;
+  setTwin(p.twinNs);
+  setErrN(p.errN);
+  setErrRange(p.errRangeNs);
+  updateTrigControls();
+  resetSim();
+  setState("idle");
+}
+presetSel.addEventListener("change", () => {
+  applyPreset(presetSel.value);
+  presetSel.value = "";   // back to placeholder so the same preset can be re-applied
+});
+
 resetBtn.addEventListener("click", resetSim);
 calibBtn.addEventListener("click", () => {
   calibShown = !calibShown;

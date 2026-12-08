@@ -68,6 +68,25 @@ No dependencies, no build step — just open [`tdc.html`](tdc.html) in a browser
 | Infinite buffer | on/off — grows (doubling) instead of wrapping | off |
 | `Δt range` | 0.01 – 100 ns (± half-range of the fixed, zero-centered Δt x axis) | 1 ns |
 
+**Presets** (dropdown in the button row) load ready-made demo parameter sets:
+
+- **Default parameters** — identical to "Reset to defaults".
+- **Wobble** — taps=500, tp=20 ps, max deviation=15 ps, F_TDC=150 MHz,
+  F_pulser=10001.1 Hz, trigger logic **on** at F_trigger=1299.8 Hz, trigger
+  window off, buffer=100,000, Δt range=±1 ns. A strong demo of calibration
+  against a wiggly (random-tap) delay chain with trigger gating.
+- **60ps** — same as Wobble, but F_trigger=200 Hz (≈50 pulser edges per
+  trigger period, so ~1 out of every 50th edge is recorded).
+- **3 towers** — same as Wobble, but F_pulser=15001.1 Hz, F_trigger=1500 Hz
+  and max deviation=0. The near-resonant ratio (T_trig ≈ 10.0007×T_pulser)
+  makes the trigger-selected edges land in three boxes a third of the axis
+  apart, which slowly precess — three "towers" in the box diagram.
+- **2 towers** — same as "3 towers", but F_trigger=2000 Hz.
+
+Applying a preset stops the run (state → idle) so you can press Start for a
+fresh demo; the dropdown returns to its placeholder, so a preset can be
+re-applied.
+
 Every parameter is adjustable live while the simulation runs. Sliders give coarse
 control, the text boxes accept 6 decimal places for precise values.
 
