@@ -11,13 +11,20 @@ No dependencies, no build step — just open [`tdc.html`](tdc.html) in a browser
 
 ## The model
 
-- **Delay chain** — `taps` delay elements (default 500), each with propagation delay
-  `tp` (default 20 ps). A rising edge enters at tap 0 and walks down the chain at
-  1 tap per `tp`.
+- **Delay chain** — `taps` delay elements (default 500), each with average propagation
+  delay `tp` (default 20 ps). A rising edge enters at tap 0 and walks down the chain.
+- **Tap delay variation** — each tap may carry a fixed random deviation: its delay is
+  `tp + dev_i` with `dev_i ~ Uniform(−max deviation, +max deviation)`. The max
+  deviation is dialable from 0 to tp (i.e. individual delays range from 0 to 2tp).
+  Changing the max deviation re-randomizes **all** taps (and clears the histogram,
+  since the box mapping changed); otherwise the deviations stay fixed through every
+  other operation (resets, parameter changes, pausing).
 - **Snapshot register** — the chain is read at every rising edge of the TDC clock
   (`F_TDC`, default 150 MHz). The tap the edge is in at snapshot time is the **box**
-  for that event: `box = floor((T_clk − δ) / tp)`, where `δ` is how far past the
-  previous clock edge the pulser edge arrived.
+  for that event: with an edge travel time T since arrival, the box is the largest
+  tap b with cumulative delay `cumDelay[b] ≤ T` (for uniform taps this is
+  `box = floor((T_clk − δ)/tp)`, where `δ` is how far past the previous clock edge
+  the pulser edge arrived).
 - **Sub-clock range** — the edge can only be in boxes `0 … floor(T_clk/tp)` at
   snapshot time. With the defaults (T_clk = 6.667 ns, tp = 20 ps) that is box 333.
   Taps beyond that are physically unreachable and are shaded on the chart. If the
@@ -50,6 +57,7 @@ No dependencies, no build step — just open [`tdc.html`](tdc.html) in a browser
 |---|---|---|
 | `taps` | 10 – 4,000 | 500 |
 | `tp` | 1 – 100 ps | 20 ps |
+| `max deviation` | 0 – tp, uniform per-tap deviation; changing it re-randomizes all taps | 0 ps |
 | `F_TDC` | 10 – 400 MHz (6-decimal text box) | 150 MHz |
 | `F_pulser` | 0.1 – 200 kHz (6-decimal text box) | 10001.1 Hz |
 | `F_trigger` | 1 – 200 kHz (6-decimal text box) | 1500 Hz |
@@ -70,7 +78,8 @@ control, the text boxes accept 6 decimal places for precise values.
   diagram multiplied by T_clk = 1/F_TDC. The x axis is the tap index (as in the box
   diagram), the y axis runs from 0 to 1/F_TDC — the time period the delay chain
   bridges. The curve updates live while the simulation runs; a dashed line shows the
-  ideal (linear) calibration for comparison.
+  ideal calibration for comparison — a straight line for uniform taps, and the true
+  (random) cumulative delay curve when tap delay variation is active.
 - **Calculate Δt hist. / Hide Δt hist.** — toggles a third plot: a histogram of the
   timing error **Δt = t_meas − t_exact**, where t_meas is the time reconstructed from
   the (current) calibration curve for the event's box and t_exact is the true time of
@@ -82,10 +91,11 @@ control, the text boxes accept 6 decimal places for precise values.
   spanning ±"Δt range" (default ±1 ns; axis unit switches to ps below 1 ns).
   Events outside the range do not appear in the bars but still count into μ/σ/N. The
   plot shows the mean μ, the standard deviation σ, and the sample count N.
-  For an ideal TDC this converges to a flat distribution of width tp — the pure
-  quantization error (σ ≈ tp/√12 ≈ 0.29·tp); while the box diagram is still filling,
-  the imperfect calibration curve makes the spread wider, and you can watch it
-  collapse as the calibration converges.
+  For uniform taps (max deviation = 0) this converges to a flat distribution of width
+  tp — the pure quantization error (σ ≈ tp/√12 ≈ 0.29·tp); with tap delay variation
+  the width varies from tap to tap (0 … 2tp) and the distribution reflects the random
+  delays. While the box diagram is still filling, the imperfect calibration curve
+  makes the spread wider, and you can watch it collapse as the calibration converges.
 - **Reset to defaults** — restores all parameters, clears the histogram, and stops.
 - Keyboard: `Space` = start/pause, `R` = reset.
 

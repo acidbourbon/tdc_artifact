@@ -125,6 +125,12 @@
     <span class="unit">ps</span>
   </div>
   <div class="ctl">
+    <label for="devSlider">max deviation</label>
+    <input type="range" id="devSlider" min="0" max="20" step="0.5" value="0">
+    <input type="number" id="devNum" min="0" max="20" step="0.5" value="0">
+    <span class="unit">±ps</span>
+  </div>
+  <div class="ctl">
     <label for="fTdcSlider">F_TDC</label>
     <input type="range" id="fTdcSlider" min="10" max="400" step="1" value="150">
     <input type="number" id="fTdcNum" class="wide" min="10" max="400" step="0.000001" value="150">
@@ -206,7 +212,8 @@
   the Δt hist. shows t_meas − t_exact for the last "buffer" events ·
   changing the buffer size or pressing "Clear buffer" empties it ·
   the infinite buffer grows until RAM runs out ·
-  the Δt range sets a fixed, zero-centered x axis (default ±1 ns)
+  the Δt range sets a fixed, zero-centered x axis (default ±1 ns) ·
+  changing the max deviation re-randomizes all taps and clears the histogram
 </div>
 
 <script>
@@ -302,10 +309,13 @@ function growErr() {
 }
 
 /* ---------------- Defaults & state ---------------- */
-const DEFAULTS = { nTaps: 500, tp: 20, fTDC: 150, fPulser: 10001.1, fTrigger: 1500, twinNs: 1000, errN: 100000, errRangeNs: 1 };
+const DEFAULTS = { nTaps: 500, tp: 20, fTDC: 150, fPulser: 10001.1, fTrigger: 1500, twinNs: 1000, errN: 100000, errRangeNs: 1, devMax: 0 };
 
 let nTaps   = DEFAULTS.nTaps;    // number of delay elements
-let tp      = DEFAULTS.tp;       // ps per element
+let tp      = DEFAULTS.tp;       // ps per element (average)
+let devMax  = DEFAULTS.devMax;   // max tap delay deviation, ps (0 .. tp)
+let devArr  = new Float32Array(nTaps); // per-tap random deviation, ps (fixed until re-randomized)
+let cumDelay = null;            // cumDelay[b] = ps to reach tap b
 let fTDC    = DEFAULTS.fTDC;     // MHz
 let fPulser = DEFAULTS.fPulser;  // Hz
 let fTrigger= DEFAULTS.fTrigger; // Hz
@@ -336,20 +346,37 @@ function derived() {
   const frac = cycPerPulse - Math.floor(cycPerPulse);
   const trigPeriod = Math.max(1, Math.round(fTDC * 1e6 / fTrigger)); // trigger period, in TDC cycles
   const fTrigReal = fTDC * 1e6 / trigPeriod;     // realized trigger frequency
-  const activeEnd = Math.min(nTaps - 1, Math.floor(tapsPerCycle)); // last reachable tap
-  const overflowFrac = tapsPerCycle > nTaps ? 1 - nTaps / tapsPerCycle : 0;
+  const activeEnd = Math.min(nTaps - 1, Math.floor(tapsPerCycle)); // last reachable tap (nominal)
+  const overflowFrac = Math.max(0, 1 - cumDelay[nTaps] / TclkPs); // actual chain delay vs T_clk
+  let rlo = 0, rhi = nTaps + 1;                       // largest b with cumDelay[b] <= T_clk
+  while (rhi - rlo > 1) { const rm = (rlo + rhi) >> 1; if (cumDelay[rm] <= TclkPs) rlo = rm; else rhi = rm; }
+  const reachTaps = rlo;
   const stepTaps = frac * tapsPerCycle;          // box drift per pulse
   const sweepPulses = stepTaps > 1e-9 ? (activeEnd + 1) / stepTaps : Infinity;
   const sweepTime = sweepPulses / fPulser;       // sim seconds for a full walk
   return { Tclk, TclkPs, chainPs, tapsPerCycle, cycPerPulse, frac, activeEnd,
-           overflowFrac, stepTaps, sweepTime, trigPeriod, fTrigReal };
+           overflowFrac, stepTaps, sweepTime, trigPeriod, fTrigReal, reachTaps };
 }
 
+/* cumulative delay curve: cumDelay[b] = sum of tap delays 0..b-1, in ps */
+function rebuildCumDelay() {
+  cumDelay = new Float64Array(nTaps + 1);
+  for (let i = 0; i < nTaps; i++) cumDelay[i + 1] = cumDelay[i] + tp + devArr[i];
+}
+rebuildCumDelay();
+
 /* Box for a pulse with the current phase:
-   at the snapshot (next TDC edge) the edge has walked (T_clk - delta) -> box = floor(.../tp) */
+   the edge has travelled T = T_clk*(1 - phase) since arrival; the box is the largest
+   tap b with cumDelay[b] <= T. Returns nTaps if the edge left the chain (→ overflow). */
 function boxForPhase(phase) {
   const d = derived();
-  return Math.floor(d.tapsPerCycle * (1 - phase));
+  const T = d.TclkPs * (1 - phase);
+  let lo = 0, hi = nTaps;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (cumDelay[mid] <= T) lo = mid; else hi = mid;
+  }
+  return lo;
 }
 
 /* Box where the next RECORDED edge will land (trigger- and window-aware).
@@ -502,8 +529,8 @@ function draw() {
     ctx.fillText(fmt(val), plotL - 8, y);
   }
 
-  /* unreachable region (chain longer than one TDC cycle) */
-  const pxReach = plotL + Math.min(nTaps, Math.ceil(d.tapsPerCycle)) / nTaps * plotW;
+  /* unreachable region (chain shorter than one TDC cycle) */
+  const pxReach = plotL + d.reachTaps / nTaps * plotW;
   if (pxReach < plotR - 1) {
     ctx.fillStyle = "rgba(148,163,184,.07)";
     ctx.fillRect(pxReach, plotT, plotR - pxReach, plotH);
@@ -518,7 +545,7 @@ function draw() {
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
     ctx.font = "10px system-ui, sans-serif";
-    ctx.fillText("unreachable (taps·tp > T_clk)", pxReach + 5, plotT + 4);
+    ctx.fillText("unreachable (chain < T_clk)", pxReach + 5, plotT + 4);
     ctx.fillStyle = "rgba(148,163,184,.5)";
     ctx.fillText("edge never reaches these taps at snapshot time", pxReach + 5, plotT + 17);
   }
@@ -634,13 +661,13 @@ function drawCalib() {
     cctx.fillText((TclkNs * frac).toFixed(2), cL - 8, y);
   }
 
-  /* ideal reference: linear up to the sub-clock range, then flat */
+  /* ideal reference: the true cumulative delay curve (straight when deviation = 0) */
   cctx.strokeStyle = "rgba(226,232,240,.5)";
   cctx.setLineDash([5, 4]);
   cctx.beginPath();
   for (let x = 0; x < cW; x++) {
-    const tapsHere = (x + 1) / cW * nTaps;
-    const yIdeal = Math.min(tapsHere / d.tapsPerCycle, 1);
+    const b = Math.min(nTaps, Math.round((x + 1) / cW * nTaps));
+    const yIdeal = Math.min(cumDelay[b], d.TclkPs) / d.TclkPs;
     const y = cB - yIdeal * cH;
     if (x === 0) cctx.moveTo(cL + x + 0.5, y);
     else cctx.lineTo(cL + x + 0.5, y);
@@ -651,7 +678,7 @@ function drawCalib() {
   cctx.font = "10px system-ui, sans-serif";
   cctx.textAlign = "left";
   cctx.textBaseline = "bottom";
-  cctx.fillText("ideal (linear)", cL + 5, cB - Math.min(0.9, nTaps / d.tapsPerCycle) * cH - 4);
+  cctx.fillText("ideal (true delays)", cL + 5, cB - Math.min(0.9, nTaps / d.tapsPerCycle) * cH - 4);
 
   /* the calibration curve itself */
   if (total > 0) {
@@ -885,6 +912,8 @@ const tapSlider  = document.getElementById("tapSlider");
 const tapNum     = document.getElementById("tapNum");
 const tpSlider   = document.getElementById("tpSlider");
 const tpNum      = document.getElementById("tpNum");
+const devSlider  = document.getElementById("devSlider");
+const devNum     = document.getElementById("devNum");
 const fTdcSlider = document.getElementById("fTdcSlider");
 const fTdcNum    = document.getElementById("fTdcNum");
 const fPulserSlider = document.getElementById("fPulserSlider");
@@ -925,11 +954,35 @@ function setTaps(v) {
   total = 0;
   overflow = 0;
   clearErr();
+  // keep existing deviations, draw new ones for added taps
+  const nd = new Float32Array(v);
+  for (let i = 0; i < v; i++) nd[i] = i < devArr.length ? devArr[i] : (Math.random() * 2 - 1) * devMax;
+  devArr = nd;
+  rebuildCumDelay();
 }
 function setTp(v) {
   tp = Math.min(100, Math.max(1, v));
   tpSlider.value = tp;
   tpNum.value = tp;
+  devSlider.max = tp;   // max dialable deviation is capped at tp
+  devNum.max = tp;
+  if (devMax > tp) setDevMax(tp);  // clamped → re-randomize (the setting changed)
+  else rebuildCumDelay();
+}
+function setDevMax(v) {
+  v = Math.min(tp, Math.max(0, v));
+  if (v === devMax) return;
+  devMax = v;
+  for (let i = 0; i < nTaps; i++) devArr[i] = (Math.random() * 2 - 1) * devMax;
+  rebuildCumDelay();
+  devSlider.value = v;
+  devNum.value = v;
+  // box mapping changed → old histogram is invalid
+  counts.fill(0);
+  total = 0;
+  overflow = 0;
+  lastBox = null;
+  clearErr();
 }
 function setFTDC(v) {
   fTDC = Math.min(400, Math.max(10, Math.round(v * 1e6) / 1e6));
@@ -981,6 +1034,7 @@ function updateTrigControls() {
 function resetToDefaults() {
   setTaps(DEFAULTS.nTaps);
   setTp(DEFAULTS.tp);
+  setDevMax(DEFAULTS.devMax);
   setFTDC(DEFAULTS.fTDC);
   setFPulser(DEFAULTS.fPulser);
   setFTrigger(DEFAULTS.fTrigger);
@@ -1018,6 +1072,8 @@ tapSlider.addEventListener("input",     () => { tapNum.value = tapSlider.value; 
 tapNum.addEventListener("change",       () => setTaps(+tapNum.value || DEFAULTS.nTaps));
 tpSlider.addEventListener("input",      () => { tpNum.value = tpSlider.value; setTp(+tpSlider.value); });
 tpNum.addEventListener("change",        () => setTp(+tpNum.value || DEFAULTS.tp));
+devSlider.addEventListener("input",     () => { devNum.value = devSlider.value; setDevMax(+devSlider.value); });
+devNum.addEventListener("change",       () => setDevMax(+devNum.value || DEFAULTS.devMax));
 fTdcSlider.addEventListener("input",    () => { fTdcNum.value = fTdcSlider.value; setFTDC(+fTdcSlider.value); });
 fTdcNum.addEventListener("change",      () => setFTDC(+fTdcNum.value || DEFAULTS.fTDC));
 fPulserSlider.addEventListener("input", () => { fPulserNum.value = fPulserSlider.value; setFPulser(+fPulserSlider.value); });
