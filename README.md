@@ -19,17 +19,29 @@ No dependencies, no build step — just open [`tdc.html`](tdc.html) in a browser
   Changing the max deviation re-randomizes **all** taps (and clears the histogram,
   since the box mapping changed); otherwise the deviations stay fixed through every
   other operation (resets, parameter changes, pausing).
+- **Loopback** — the chain is a closed ring: the output of the last tap is connected
+  back to the input of the first tap through a **loopback** path with delay
+  `tLoop` (default 0 ps, adjustable in steps of 1 ps). The delay line therefore
+  consists of `taps` delay elements **plus one loopback element**, and a pulse that
+  reaches the end of the chain is recycled back to the start — it is never lost. If
+  the chain is shorter than one TDC period the pulse can complete one or more full
+  laps before the snapshot. The box diagram's x axis is the **element index**
+  `0 … taps` (the last, green, element is the loopback); with `tLoop = 0` the
+  loopback element is empty, so the behaviour is identical to a plain delay line.
 - **Snapshot register** — the chain is read at every rising edge of the TDC clock
-  (`F_TDC`, default 150 MHz). The tap the edge is in at snapshot time is the **box**
-  for that event: with an edge travel time T since arrival, the box is the largest
-  tap b with cumulative delay `cumDelay[b] ≤ T` (for uniform taps this is
+  (`F_TDC`, default 150 MHz). The element the edge is in at snapshot time is the **box**
+  for that event: with an edge travel time T since arrival, the edge sits at position
+  `p = T mod (ring delay)` around the ring, and the box is the largest element b with
+  cumulative delay `ringCum[b] ≤ p` (for uniform taps and no wrap this is
   `box = floor((T_clk − δ)/tp)`, where `δ` is how far past the previous clock edge
   the pulser edge arrived).
-- **Sub-clock range** — the edge can only be in boxes `0 … floor(T_clk/tp)` at
-  snapshot time. With the defaults (T_clk = 6.667 ns, tp = 20 ps) that is box 333.
-  Taps beyond that are physically unreachable and are shaded on the chart. If the
-  chain is *shorter* than one clock period (`taps·tp < T_clk`), edges that arrive too
-  late for the chain to hold them are counted as **overflow**.
+- **Reachable range** — at snapshot time the edge has travelled at most `T_clk` since
+  arrival, so it can only be in the ring elements whose start is within
+  `min(T_clk, ring delay)` of the input (where the *ring delay* is the chain delay plus
+  the loopback). With the defaults (T_clk = 6.667 ns, tp = 20 ps) that is element 333.
+  Elements beyond the dashed amber line are physically unreachable and are shaded on the
+  chart. When the ring is *shorter* than one clock period the edge completes full laps,
+  so taps near the start are visited more than once per walk (they appear taller).
 - **Pulser** — a periodic test signal at `F_pulser` (default 1001.1 Hz). Because the
   pulser and the TDC clock are (nearly) incommensurate, the edge phase creeps slowly
   from box to box: the classic box-diagram *walk*. Watching the histogram flatten out
@@ -58,6 +70,7 @@ No dependencies, no build step — just open [`tdc.html`](tdc.html) in a browser
 | `taps` | 10 – 4,000 | 500 |
 | `tp` | 1 – 100 ps | 20 ps |
 | `max deviation` | 0 – tp, uniform per-tap deviation; changing it re-randomizes all taps | 0 ps |
+| `loopback` | 0 – 10,000 ps (step 1 ps); delay of the path that recycles the edge back to the start; changing it clears the histogram | 0 ps |
 | `F_TDC` | 10 – 400 MHz (6-decimal text box) | 150 MHz |
 | `F_pulser` | 0.1 – 200 kHz (6-decimal text box) | 10001.1 Hz |
 | `F_trigger` | 1 – 200 kHz (6-decimal text box) | 1500 Hz |
@@ -71,6 +84,8 @@ No dependencies, no build step — just open [`tdc.html`](tdc.html) in a browser
 **Presets** (dropdown in the button row) load ready-made demo parameter sets:
 
 - **Default parameters** — identical to "Reset to defaults".
+- **1 step** — identical to "Default parameters", but with the **Trigger logic** enabled
+  (default F_trigger=1500 Hz, ≈7 pulser edges per trigger period, so ~1 in 7 is recorded).
 - **Wobble** — taps=500, tp=20 ps, max deviation=15 ps, F_TDC=150 MHz,
   F_pulser=10001.1 Hz, trigger logic **on** at F_trigger=1299.8 Hz, trigger
   window off, buffer=100,000, Δt range=±1 ns. A strong demo of calibration
@@ -82,6 +97,13 @@ No dependencies, no build step — just open [`tdc.html`](tdc.html) in a browser
   makes the trigger-selected edges land in three boxes a third of the axis
   apart, which slowly precess — three "towers" in the box diagram.
 - **2 towers** — same as "3 towers", but F_trigger=2000 Hz.
+- **wavy staircase** — same as "2 towers", but F_trigger=1505 Hz (≈10 pulser edges per
+  trigger period). The near-integer, slightly-off ratio makes the trigger-selected edges
+  precess into a slowly moving, wavy staircase across the box diagram.
+- **tall grass** — same as "2 towers", but F_pulser=149999 Hz and F_trigger=75000 Hz
+  (≈2 pulser edges per trigger period; the pulser runs near 150 kHz).
+- **needles** — same as "tall grass", but F_trigger=10000 Hz (≈15 pulser edges per
+  trigger period).
 
 Applying a preset stops the run (state → idle) so you can press Start for a
 fresh demo; the dropdown returns to its placeholder, so a preset can be
@@ -94,15 +116,17 @@ control, the text boxes accept 6 decimal places for precise values.
   histogram.
 - **Calculate calib. curve / Hide calib. curve** — toggles a second plot below the box
   diagram: the **calibration curve**, i.e. the normalized cumulative sum of the box
-  diagram multiplied by T_clk = 1/F_TDC. The x axis is the tap index (as in the box
-  diagram), the y axis runs from 0 to 1/F_TDC — the time period the delay chain
-  bridges. The curve updates live while the simulation runs; a dashed line shows the
+  diagram multiplied by T_clk = 1/F_TDC. The x axis is the element index (as in the box
+  diagram: taps plus the loopback), the y axis runs from 0 to 1/F_TDC — the time period
+  the delay chain bridges. The curve updates live while the simulation runs; a dashed line shows the
   ideal calibration for comparison — a straight line for uniform taps, and the true
   (random) cumulative delay curve when tap delay variation is active.
 - **Calculate Δt hist. / Hide Δt hist.** — toggles a third plot: a histogram of the
   timing error **Δt = t_meas − t_exact**, where t_meas is the time reconstructed from
-  the (current) calibration curve for the event's box and t_exact is the true time of
-  the pulser edge (arrival → snapshot clock edge). The last `buffer` recorded events
+  the (current) calibration curve for the event's box and t_exact is the true travel
+  time of the pulser edge (arrival → snapshot clock edge), taken modulo the ring delay
+  so it is the time *within the lap* the edge is in (identical to the total travel time
+  when the edge never wraps). The last `buffer` recorded events
   (ring buffer, size 1k–1M, adjustable; changing the size clears the buffer) are
   used. The "Clear buffer" button empties it at any time; with the "Infinite buffer"
   checkbox, the buffer doubles in size whenever it fills (until RAM runs out) instead
@@ -120,25 +144,28 @@ control, the text boxes accept 6 decimal places for precise values.
 
 ## Read-outs
 
-- **Events / Ignored / Overflow** — recorded events, edges discarded by trigger
-  gating, events that don't fit the chain.
+- **Events / Ignored** — recorded events and edges discarded by trigger gating. (With a
+  loopback the edge is never lost, so there is no overflow.)
 - **Next edge → tap** — where the next *recorded* edge will land (trigger-aware).
 - **Walk** — the box drift per pulse; *stationary* means the pulser is exactly
   commensurate with the TDC clock.
-- The info line shows T_clk, the chain delay, T_clk/tp, the pulse-to-pulse interval
-  in TDC cycles plus sub-cycle offset, the full-walk duration, and the trigger period
-  with its realized frequency.
-- Chart markers: dashed amber line = end of the sub-clock range (T_clk/tp);
-  dashed white line = uniform average of the reachable boxes; green line = position
-  of the next recorded edge; small blue tick = last event.
+- The info line shows T_clk, the chain delay (plus the loopback), the total ring delay,
+  T_clk/tp, the pulse-to-pulse interval in TDC cycles plus sub-cycle offset, the
+  full-walk duration, and the trigger period with its realized frequency.
+- Chart markers: dashed amber line = end of the reachable range (ring < T_clk);
+  dashed white line = uniform average of the reachable elements; green bar/label = the
+  loopback element (last element); green line = position of the next recorded edge
+  (labeled "loop" when it falls in the loopback); small blue tick = last event.
 
 ## Notes
 
 - The simulation runs in **real time** and is fully deterministic (no noise) — this
   is an ideal TDC, so a perfect box diagram fills uniformly, and the calibration
-  curve is a straight line (up to the sub-clock range T_clk/tp) that flattens off.
-- The calibration curve is the TDC transfer function: it maps a tap index to the
-  time offset that tap corresponds to. Deviations from linearity in a real TDC show
-  up directly here.
+  curve is a straight line (up to the reachable range) that flattens off. With tap
+  delay variation it wiggles, and with a non-zero loopback the ideal reference shows
+  a final step of `tLoop` at the end of the ring.
+- The calibration curve is the TDC transfer function: it maps an element index (tap or
+  loopback) to the time offset that element corresponds to. Deviations from linearity in
+  a real TDC show up directly here.
 - It is an educational/verification mock-up, not a cycle-accurate hardware model:
   setup/hold, metastability and routing effects are not modeled.

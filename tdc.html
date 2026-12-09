@@ -119,8 +119,9 @@
 <h1>Tapped Delay Line TDC — Box Diagram</h1>
 <p class="subtitle">
   Each rising edge of the pulser enters the delay chain and walks down it at 1 tap per tp.
-  At the next TDC clock edge the snapshot register records which tap the edge is in — that tap
-  index is the "box" for this event.
+  At the next TDC clock edge the snapshot register records which element the edge is in — that
+  element index is the "box" for this event. A loopback at the end of the chain recycles the edge
+  back to the start, so it is never lost (the last element on the x axis is the loopback).
 </p>
 
 <div class="panel">
@@ -140,6 +141,12 @@
     <input type="range" id="devSlider" min="0" max="20" step="0.5" value="0">
     <input type="number" id="devNum" min="0" max="20" step="0.5" value="0">
     <span class="unit">±ps</span>
+  </div>
+  <div class="ctl">
+    <label for="tloopSlider">loopback</label>
+    <input type="range" id="tloopSlider" min="0" max="10000" step="1" value="0">
+    <input type="number" id="tloopNum" min="0" max="10000" step="1" value="0">
+    <span class="unit">ps</span>
   </div>
   <div class="ctl">
     <label for="fTdcSlider">F_TDC</label>
@@ -194,10 +201,14 @@
     <select id="presetSel" title="Load a preset parameter set">
       <option value="" disabled selected>presets…</option>
       <option value="default">Default parameters</option>
+      <option value="1 step">1 step</option>
       <option value="wobble">Wobble</option>
       <option value="60ps">60ps</option>
       <option value="3 towers">3 towers</option>
       <option value="2 towers">2 towers</option>
+      <option value="wavy staircase">wavy staircase</option>
+      <option value="tall grass">tall grass</option>
+      <option value="needles">needles</option>
     </select>
     <button id="startBtn">Start</button>
     <button id="pauseBtn" disabled>Pause</button>
@@ -216,14 +227,16 @@
 <div class="stats">
   <span>Events: <b id="totalCount">0</b></span>
   <span>Ignored: <b id="ignCount">0</b></span>
-  <span>Overflow: <b id="overCount">0</b></span>
   <span>Next edge → tap: <b id="nextTap">–</b></span>
   <span>Walk: <b id="walkRate">–</b></span>
 </div>
 <div class="info" id="infoLine"></div>
 <div class="hint">
   Space = start / pause, R = reset · all parameters are live-adjustable ·
-  changing taps clears the histogram · dashed amber line = T_clk/tp (end of sub-clock range),
+  changing taps, the max deviation or the loopback clears the histogram ·
+  the loopback (green bar, last element) recycles the edge back into the line, so it is
+  never lost — the edge may complete full laps before the snapshot ·
+  dashed amber line = end of the reachable range (ring &lt; T_clk),
   green line = where the next recorded edge will land ·
   with trigger logic on, only the first pulser edge after each trigger is recorded ·
   with trigger window on, that edge must arrive within T_window after the trigger ·
@@ -231,8 +244,7 @@
   the Δt hist. shows t_meas − t_exact for the last "buffer" events ·
   changing the buffer size or pressing "Clear buffer" empties it ·
   the infinite buffer grows until RAM runs out ·
-  the Δt range sets a fixed, zero-centered x axis (default ±1 ns) ·
-  changing the max deviation re-randomizes all taps and clears the histogram
+  the Δt range sets a fixed, zero-centered x axis (default ±1 ns)
 </div>
 
 <script>
@@ -328,20 +340,21 @@ function growErr() {
 }
 
 /* ---------------- Defaults & state ---------------- */
-const DEFAULTS = { nTaps: 500, tp: 20, fTDC: 150, fPulser: 10001.1, fTrigger: 1500, twinNs: 1000, errN: 100000, errRangeNs: 1, devMax: 0 };
+const DEFAULTS = { nTaps: 500, tp: 20, fTDC: 150, fPulser: 10001.1, fTrigger: 1500, twinNs: 1000, errN: 100000, errRangeNs: 1, devMax: 0, tLoop: 0 };
 
-let nTaps   = DEFAULTS.nTaps;    // number of delay elements
+let nTaps   = DEFAULTS.nTaps;    // number of delay elements (taps)
 let tp      = DEFAULTS.tp;       // ps per element (average)
 let devMax  = DEFAULTS.devMax;   // max tap delay deviation, ps (0 .. tp)
 let devArr  = new Float32Array(nTaps); // per-tap random deviation, ps (fixed until re-randomized)
+let tLoop   = DEFAULTS.tLoop;    // loopback delay, ps (path from end of chain back to tap 0)
 let cumDelay = null;            // cumDelay[b] = ps to reach tap b
+let ringCum  = null;            // ringCum[b] = ps around the ring to element b (0..nTaps+1)
 let fTDC    = DEFAULTS.fTDC;     // MHz
 let fPulser = DEFAULTS.fPulser;  // Hz
 let fTrigger= DEFAULTS.fTrigger; // Hz
 
-let counts = new Float64Array(nTaps);
+let counts = new Float64Array(nTaps + 1); // per ring element: nTaps taps + 1 loopback
 let total = 0;
-let overflow = 0;
 let ignored = 0;                 // pulser edges discarded by trigger gating
 let pulsePhase = 0;   // edge phase within the current TDC cycle, in cycles [0,1)
 let nextPulseAt = 0;  // sim time of next pulser edge
@@ -359,41 +372,53 @@ let lastT = null;
 function derived() {
   const Tclk = 1 / (fTDC * 1e6);                 // s
   const TclkPs = Tclk * 1e12;                    // ps
-  const chainPs = nTaps * tp;                    // ps
-  const tapsPerCycle = TclkPs / tp;              // taps that fit in one TDC cycle
+  const nElems = nTaps + 1;                      // ring elements: nTaps taps + 1 loopback
+  const chainPs = cumDelay[nTaps];               // actual chain delay (sum of tap delays), ps
+  const ringDelay = ringCum[nElems];             // delay around one full lap, ps
+  const tapsPerCycle = TclkPs / tp;              // taps that fit in one TDC cycle (nominal)
   const cycPerPulse = fTDC * 1e6 / fPulser;      // TDC cycles between pulses
   const frac = cycPerPulse - Math.floor(cycPerPulse);
   const trigPeriod = Math.max(1, Math.round(fTDC * 1e6 / fTrigger)); // trigger period, in TDC cycles
   const fTrigReal = fTDC * 1e6 / trigPeriod;     // realized trigger frequency
-  const activeEnd = Math.min(nTaps - 1, Math.floor(tapsPerCycle)); // last reachable tap (nominal)
-  const overflowFrac = Math.max(0, 1 - cumDelay[nTaps] / TclkPs); // actual chain delay vs T_clk
-  let rlo = 0, rhi = nTaps + 1;                       // largest b with cumDelay[b] <= T_clk
-  while (rhi - rlo > 1) { const rm = (rlo + rhi) >> 1; if (cumDelay[rm] <= TclkPs) rlo = rm; else rhi = rm; }
-  const reachTaps = rlo;
-  const stepTaps = frac * tapsPerCycle;          // box drift per pulse
-  const sweepPulses = stepTaps > 1e-9 ? (activeEnd + 1) / stepTaps : Infinity;
-  const sweepTime = sweepPulses / fPulser;       // sim seconds for a full walk
-  return { Tclk, TclkPs, chainPs, tapsPerCycle, cycPerPulse, frac, activeEnd,
-           overflowFrac, stepTaps, sweepTime, trigPeriod, fTrigReal, reachTaps };
+  // reachable ring elements: the edge can travel at most T_clk (capped at one full lap)
+  const travelPs = Math.min(TclkPs, ringDelay);
+  let rlo = 0, rhi = nElems;                       // largest i with ringCum[i] < travelPs
+  while (rhi - rlo > 1) { const rm = (rlo + rhi) >> 1; if (ringCum[rm] < travelPs) rlo = rm; else rhi = rm; }
+  const reachElems = rlo + 1;                      // number of reachable ring elements
+  const stepElems = frac * tapsPerCycle;          // element drift per pulse (nominal)
+  const sweepPulses = stepElems > 1e-9 ? reachElems / stepElems : Infinity;
+  const sweepTime = sweepPulses / fPulser;        // sim seconds for a full walk
+  return { Tclk, TclkPs, chainPs, nElems, ringDelay, tapsPerCycle, cycPerPulse, frac,
+           stepElems, sweepTime, trigPeriod, fTrigReal, reachElems };
 }
 
-/* cumulative delay curve: cumDelay[b] = sum of tap delays 0..b-1, in ps */
+/* cumulative delay curves, in ps:
+   cumDelay[b] = sum of tap delays 0..b-1 (b in 0..nTaps)
+   ringCum[b]  = delay around the ring to the start of element b (b in 0..nTaps+1),
+                 the last element (index nTaps) being the loopback of delay tLoop. */
 function rebuildCumDelay() {
   cumDelay = new Float64Array(nTaps + 1);
-  for (let i = 0; i < nTaps; i++) cumDelay[i + 1] = cumDelay[i] + tp + devArr[i];
+  ringCum = new Float64Array(nTaps + 2);
+  for (let i = 0; i < nTaps; i++) {
+    const d = tp + devArr[i];
+    cumDelay[i + 1] = cumDelay[i] + d;
+    ringCum[i + 1] = ringCum[i] + d;
+  }
+  ringCum[nTaps + 1] = ringCum[nTaps] + tLoop;   // loopback element (index nTaps)
 }
 rebuildCumDelay();
 
-/* Box for a pulse with the current phase:
-   the edge has travelled T = T_clk*(1 - phase) since arrival; the box is the largest
-   tap b with cumDelay[b] <= T. Returns nTaps if the edge left the chain (→ overflow). */
+/* Box (ring element) for a pulse with the current phase:
+   the edge has travelled T = T_clk*(1 - phase) since arrival; its position on the ring
+   is p = T mod ringDelay (it may have completed laps). The box is the largest element
+   b with ringCum[b] <= p. Element nTaps means "in the loopback". */
 function boxForPhase(phase) {
   const d = derived();
-  const T = d.TclkPs * (1 - phase);
-  let lo = 0, hi = nTaps;
+  const p = (d.TclkPs * (1 - phase)) % d.ringDelay;
+  let lo = 0, hi = d.nElems;
   while (hi - lo > 1) {
     const mid = (lo + hi) >> 1;
-    if (cumDelay[mid] <= T) lo = mid; else hi = mid;
+    if (ringCum[mid] <= p) lo = mid; else hi = mid;
   }
   return lo;
 }
@@ -436,12 +461,11 @@ function advance(dtSim) {
       nextTrigAt += Ttrig;
     } else {
       if (nextPulseAt > simTime) break;
-      // pulser edge
+      // pulser edge (with a loopback the edge is never lost, so it is always recorded)
       if (!trigEnabled || (armedUntil >= 0 && nextPulseAt <= armedUntil)) {
         total++;
         const box = boxForPhase(pulsePhase);
-        if (box < 0 || box >= nTaps) overflow++;
-        else { counts[box]++; lastBox = box; pushErr(box, pulsePhase); }
+        counts[box]++; lastBox = box; pushErr(box, pulsePhase);
       } else {
         ignored++;
       }
@@ -455,7 +479,6 @@ function advance(dtSim) {
 function resetSim() {
   counts.fill(0);
   total = 0;
-  overflow = 0;
   pulsePhase = 0;
   nextPulseAt = 0;
   nextTrigAt = 0;
@@ -496,27 +519,28 @@ function draw() {
   const d = derived();
   ctx.clearRect(0, 0, W, H);
 
-  /* bar representation: per-bin if they fit, else aggregate into screen columns */
+  const nE = d.nElems;   // ring elements: nTaps taps + 1 loopback
+  /* bar representation: per-element if they fit, else aggregate into screen columns */
   let yMax;
-  if (nTaps <= plotW) {
-    const bw = plotW / nTaps;
+  if (nE <= plotW) {
+    const bw = plotW / nE;
     yMax = 0;
-    for (let i = 0; i < nTaps; i++) if (counts[i] > yMax) yMax = counts[i];
+    for (let i = 0; i < nE; i++) if (counts[i] > yMax) yMax = counts[i];
     yMax = niceCeil(yMax * 1.05);
     const bwGap = bw > 3 ? 1 : 0;
-    ctx.fillStyle = "rgba(56,189,248,.85)";
-    for (let i = 0; i < nTaps; i++) {
+    for (let i = 0; i < nE; i++) {
       const c = counts[i];
       if (c === 0) continue;
       const h = (c / yMax) * plotH;
+      ctx.fillStyle = (i === nTaps) ? "rgba(34,197,94,.85)" : "rgba(56,189,248,.85)";
       ctx.fillRect(plotL + i * bw + bwGap / 2, plotB - h, Math.max(1, bw - bwGap), h);
     }
   } else {
     const cols = new Float64Array(plotW);
-    for (let i = 0; i < nTaps; i++) {
+    for (let i = 0; i < nE; i++) {
       const c = counts[i];
       if (!c) continue;
-      const col = Math.min(plotW - 1, Math.floor(i * plotW / nTaps));
+      const col = Math.min(plotW - 1, Math.floor(i * plotW / nE));
       cols[col] += c;
     }
     yMax = 0;
@@ -548,8 +572,8 @@ function draw() {
     ctx.fillText(fmt(val), plotL - 8, y);
   }
 
-  /* unreachable region (chain shorter than one TDC cycle) */
-  const pxReach = plotL + d.reachTaps / nTaps * plotW;
+  /* unreachable region (edge cannot reach these elements within T_clk, even via the loopback) */
+  const pxReach = plotL + d.reachElems / nE * plotW;
   if (pxReach < plotR - 1) {
     ctx.fillStyle = "rgba(148,163,184,.07)";
     ctx.fillRect(pxReach, plotT, plotR - pxReach, plotH);
@@ -564,14 +588,14 @@ function draw() {
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
     ctx.font = "10px system-ui, sans-serif";
-    ctx.fillText("unreachable (chain < T_clk)", pxReach + 5, plotT + 4);
+    ctx.fillText("unreachable (ring < T_clk)", pxReach + 5, plotT + 4);
     ctx.fillStyle = "rgba(148,163,184,.5)";
-    ctx.fillText("edge never reaches these taps at snapshot time", pxReach + 5, plotT + 17);
+    ctx.fillText("edge never reaches these elements at snapshot time", pxReach + 5, plotT + 17);
   }
 
   /* "uniform average" reference line over the reachable range */
   if (total > 0) {
-    const ideal = total / d.tapsPerCycle;
+    const ideal = total / d.reachElems;
     if (ideal < yMax) {
       const y = plotB - (ideal / yMax) * plotH;
       ctx.strokeStyle = "rgba(226,232,240,.55)";
@@ -589,9 +613,17 @@ function draw() {
     }
   }
 
+  /* loopback label above the last (green) element */
+  const pxLoopC = plotL + (nTaps + 0.5) / nE * plotW;
+  ctx.fillStyle = "rgba(34,197,94,.8)";
+  ctx.font = "10px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.fillText("loop", pxLoopC, plotT + 2);
+
   /* last event marker (small tick) */
-  if (lastBox !== null && lastBox < nTaps) {
-    const x = plotL + (lastBox + 0.5) / nTaps * plotW;
+  if (lastBox !== null && lastBox < nE) {
+    const x = plotL + (lastBox + 0.5) / nE * plotW;
     ctx.strokeStyle = "rgba(56,189,248,.5)";
     ctx.beginPath();
     ctx.moveTo(x, plotT + 6);
@@ -602,8 +634,8 @@ function draw() {
   /* next recorded-edge marker (trigger/window-aware) */
   const nextBox = nextRecordedBox();
   if (nextBox !== null) {
-    const nb = Math.max(0, Math.min(nTaps - 1, nextBox));
-    const xNext = plotL + (nb + 0.5) / nTaps * plotW;
+    const nb = Math.max(0, Math.min(nTaps, nextBox));
+    const xNext = plotL + (nb + 0.5) / nE * plotW;
     ctx.strokeStyle = "rgba(34,197,94,.9)";
     ctx.lineWidth = 1.5;
     ctx.beginPath();
@@ -630,37 +662,38 @@ function draw() {
   ctx.font = "11px system-ui, sans-serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "top";
-  const stepX = niceStep(nTaps / 8);
-  for (let v = 0; v < nTaps; v += stepX) {
-    const x = plotL + v / nTaps * plotW;
+  const stepX = niceStep(nE / 8);
+  for (let v = 0; v < nE; v += stepX) {
+    const x = plotL + v / nE * plotW;
     ctx.beginPath();
     ctx.moveTo(x, plotB);
     ctx.lineTo(x, plotB + 4);
     ctx.stroke();
     ctx.fillText(fmt(v), x, plotB + 8);
   }
-  if (nTaps - Math.floor((nTaps - 1) / stepX) * stepX > stepX * 0.5) {
-    ctx.fillText(fmt(nTaps), plotR, plotB + 8);
+  if (nE - Math.floor((nE - 1) / stepX) * stepX > stepX * 0.5) {
+    ctx.fillText(fmt(nE), plotR, plotB + 8);
   }
   ctx.textAlign = "left";
-  ctx.fillText("tap index (delay element)", plotL, plotB + 22);
+  ctx.fillText("element index (delay element / loopback)", plotL, plotB + 22);
   ctx.textAlign = "right";
   ctx.fillText("events", plotL - 8, plotT - 14);
 }
 
-/* Calibration curve: y(tap) = T_clk * (normalized cumulative sum up to that tap).
-   x axis: tap index (as in the box diagram); y axis: 0 .. 1/F_TDC. */
+/* Calibration curve: y(element) = T_clk * (normalized cumulative sum up to that element).
+   x axis: element index (as in the box diagram, taps + loopback); y axis: 0 .. 1/F_TDC. */
 function drawCalib() {
   const d = derived();
   const TclkNs = d.Tclk * 1e9;
   cctx.clearRect(0, 0, CW, CH);
 
+  const nE = d.nElems;
   /* per-screen-column sums, then cumulative */
   const colSum = new Float64Array(cW);
-  for (let i = 0; i < nTaps; i++) {
+  for (let i = 0; i < nE; i++) {
     const c = counts[i];
     if (!c) continue;
-    colSum[Math.min(cW - 1, Math.floor(i * cW / nTaps))] += c;
+    colSum[Math.min(cW - 1, Math.floor(i * cW / nE))] += c;
   }
 
   /* y grid + ticks (0 .. T_clk) */
@@ -680,13 +713,14 @@ function drawCalib() {
     cctx.fillText((TclkNs * frac).toFixed(2), cL - 8, y);
   }
 
-  /* ideal reference: the true cumulative delay curve (straight when deviation = 0) */
+  /* ideal reference: the true cumulative delay curve around the ring
+     (straight when deviation = 0; the loopback shows as a final step of tLoop) */
   cctx.strokeStyle = "rgba(226,232,240,.5)";
   cctx.setLineDash([5, 4]);
   cctx.beginPath();
   for (let x = 0; x < cW; x++) {
-    const b = Math.min(nTaps, Math.round((x + 1) / cW * nTaps));
-    const yIdeal = Math.min(cumDelay[b], d.TclkPs) / d.TclkPs;
+    const b = Math.min(nE, Math.round((x + 1) / cW * nE));
+    const yIdeal = Math.min(ringCum[b], d.TclkPs) / d.TclkPs;
     const y = cB - yIdeal * cH;
     if (x === 0) cctx.moveTo(cL + x + 0.5, y);
     else cctx.lineTo(cL + x + 0.5, y);
@@ -697,7 +731,7 @@ function drawCalib() {
   cctx.font = "10px system-ui, sans-serif";
   cctx.textAlign = "left";
   cctx.textBaseline = "bottom";
-  cctx.fillText("ideal (true delays)", cL + 5, cB - Math.min(0.9, nTaps / d.tapsPerCycle) * cH - 4);
+  cctx.fillText("ideal (true delays)", cL + 5, cB - Math.min(0.9, nE / d.tapsPerCycle) * cH - 4);
 
   /* the calibration curve itself */
   if (total > 0) {
@@ -725,20 +759,20 @@ function drawCalib() {
   cctx.font = "11px system-ui, sans-serif";
   cctx.textAlign = "center";
   cctx.textBaseline = "top";
-  const stepX = niceStep(nTaps / 8);
-  for (let v = 0; v < nTaps; v += stepX) {
-    const x = cL + v / nTaps * cW;
+  const stepX = niceStep(nE / 8);
+  for (let v = 0; v < nE; v += stepX) {
+    const x = cL + v / nE * cW;
     cctx.beginPath();
     cctx.moveTo(x, cB);
     cctx.lineTo(x, cB + 4);
     cctx.stroke();
     cctx.fillText(fmt(v), x, cB + 8);
   }
-  if (nTaps - Math.floor((nTaps - 1) / stepX) * stepX > stepX * 0.5) {
-    cctx.fillText(fmt(nTaps), cR, cB + 8);
+  if (nE - Math.floor((nE - 1) / stepX) * stepX > stepX * 0.5) {
+    cctx.fillText(fmt(nE), cR, cB + 8);
   }
   cctx.textAlign = "left";
-  cctx.fillText("tap index", cL, cB + 22);
+  cctx.fillText("element index (tap / loopback)", cL, cB + 22);
   cctx.textAlign = "right";
   cctx.textBaseline = "alphabetic";
   cctx.fillText("offset time [ns]", cL - 8, cT - 2);
@@ -751,11 +785,12 @@ function computeErrHist() {
   errBins.fill(0);
   errMaxCount = 0;
   if (errLen === 0 || total === 0) return;
-  if (!preffArr || preffArr.length !== nTaps + 1) preffArr = new Float64Array(nTaps + 1);
   const d = derived();
+  const nE = d.nElems;
+  if (!preffArr || preffArr.length !== nE + 1) preffArr = new Float64Array(nE + 1);
   const Tclk = d.Tclk;
   preffArr[0] = 0;
-  for (let i = 0; i < nTaps; i++) preffArr[i + 1] = preffArr[i] + counts[i];
+  for (let i = 0; i < nE; i++) preffArr[i + 1] = preffArr[i] + counts[i];
   const Rps = errRangeNs * 1000;            // fixed half-range, ps
   const start = (errHead - errLen + errN) % errN;
   let sum = 0;
@@ -763,7 +798,9 @@ function computeErrHist() {
     const idx = (start + k) % errN;
     const b = errBox[idx], ph = errPhase[idx];
     const tMeas  = Tclk * (preffArr[b + 1] - 0.5 * counts[b]) / total;
-    const tExact = Tclk * (1 - ph);
+    /* t_exact: travel time within the current lap (identical to the total when the
+       edge never wraps, i.e. ringDelay > T_clk) */
+    const tExact = ((d.TclkPs * (1 - ph)) % d.ringDelay) * 1e-12;
     const diff = (tMeas - tExact) * 1e12;   // ps
     errDiffs[k] = diff;
     sum += diff;
@@ -869,7 +906,6 @@ function drawErr() {
 /* ---------------- Readouts ---------------- */
 const totalCountEl = document.getElementById("totalCount");
 const ignCountEl   = document.getElementById("ignCount");
-const overCountEl  = document.getElementById("overCount");
 const nextTapEl    = document.getElementById("nextTap");
 const walkRateEl   = document.getElementById("walkRate");
 const infoLineEl   = document.getElementById("infoLine");
@@ -878,28 +914,28 @@ function updateReadouts() {
   const d = derived();
   totalCountEl.textContent = total.toLocaleString();
   ignCountEl.textContent = ignored.toLocaleString();
-  overCountEl.textContent = overflow.toLocaleString();
-  overCountEl.className = overflow > 0 ? "warn" : "";
   const nb = nextRecordedBox();
   if (nb === null) {
     nextTapEl.textContent = "—";
     nextTapEl.className = "";
   } else {
-    nextTapEl.textContent = (nb < 0 || nb >= nTaps) ? "overflow" : String(nb);
-    nextTapEl.className = (nb < 0 || nb >= nTaps) ? "warn" : "";
+    nextTapEl.textContent = nb >= nTaps ? "loop" : String(nb);
+    nextTapEl.className = "";
   }
-  walkRateEl.textContent = d.stepTaps > 1e-9 ? d.stepTaps.toFixed(3) + " taps/pulse" : "stationary (commensurate)";
+  walkRateEl.textContent = d.stepElems > 1e-9 ? d.stepElems.toFixed(3) + " elems/pulse" : "stationary (commensurate)";
   const subOff = d.frac * d.TclkPs; // sub-cycle offset of the pulse, in ps
   const subOffStr = subOff >= 1000 ? (subOff / 1000).toFixed(3) + " ns" : subOff.toFixed(3) + " ps";
+  const psOrNs = (v) => (v >= 1000 ? (v / 1000).toFixed(3) + " ns" : v.toFixed(1) + " ps");
   infoLineEl.textContent =
     "T_clk = " + (d.TclkPs).toFixed(3) + " ps · " +
-    "taps·tp = " + (d.chainPs >= 1000 ? (d.chainPs / 1000).toFixed(3) + " ns" : d.chainPs.toFixed(1) + " ps") + " · " +
+    "chain = " + psOrNs(d.chainPs) +
+    (tLoop > 0 ? " + loop " + tLoop + " ps" : "") +
+    " · ring = " + psOrNs(d.ringDelay) + " · " +
     "T_clk/tp = " + d.tapsPerCycle.toFixed(2) + " taps · " +
     "Δt = " + Math.floor(d.cycPerPulse).toLocaleString() + " cycles + " + subOffStr + " · " +
     "full walk ≈ " + fmtTime(d.sweepTime) + " · " +
     "trigger = " + d.trigPeriod.toLocaleString() + " cycles (real " + d.fTrigReal.toFixed(4) + " Hz" +
-    (trigEnabled ? (windowOn ? ", gating on + window " + TwinNs.toLocaleString() + " ns" : ", gating on") : ", gating off") + ")" +
-    (d.overflowFrac > 0 ? " · " + (d.overflowFrac * 100).toFixed(1) + "% of events overflow (chain < T_clk)" : "");
+    (trigEnabled ? (windowOn ? ", gating on + window " + TwinNs.toLocaleString() + " ns" : ", gating on") : ", gating off") + ")";
 }
 
 /* ---------------- Main loop ---------------- */
@@ -933,6 +969,8 @@ const tpSlider   = document.getElementById("tpSlider");
 const tpNum      = document.getElementById("tpNum");
 const devSlider  = document.getElementById("devSlider");
 const devNum     = document.getElementById("devNum");
+const tLoopSlider = document.getElementById("tloopSlider");
+const tLoopNum    = document.getElementById("tloopNum");
 const fTdcSlider = document.getElementById("fTdcSlider");
 const fTdcNum    = document.getElementById("fTdcNum");
 const fPulserSlider = document.getElementById("fPulserSlider");
@@ -969,9 +1007,8 @@ function setTaps(v) {
   nTaps = v;
   tapSlider.value = v;
   tapNum.value = v;
-  counts = new Float64Array(v);
+  counts = new Float64Array(v + 1);  // nTaps taps + 1 loopback element
   total = 0;
-  overflow = 0;
   clearErr();
   // keep existing deviations, draw new ones for added taps
   const nd = new Float32Array(v);
@@ -999,7 +1036,19 @@ function setDevMax(v) {
   // box mapping changed → old histogram is invalid
   counts.fill(0);
   total = 0;
-  overflow = 0;
+  lastBox = null;
+  clearErr();
+}
+function setTLoop(v) {
+  const r = Math.min(10000, Math.max(0, Math.round(v)));
+  tLoopSlider.value = r;
+  tLoopNum.value = r;
+  if (r === tLoop) return;
+  tLoop = r;
+  rebuildCumDelay();
+  // the ring delay changed → the box mapping changed → old histogram is invalid
+  counts.fill(0);
+  total = 0;
   lastBox = null;
   clearErr();
 }
@@ -1054,6 +1103,7 @@ function resetToDefaults() {
   setTaps(DEFAULTS.nTaps);
   setTp(DEFAULTS.tp);
   setDevMax(DEFAULTS.devMax);
+  setTLoop(DEFAULTS.tLoop);
   setFTDC(DEFAULTS.fTDC);
   setFPulser(DEFAULTS.fPulser);
   setFTrigger(DEFAULTS.fTrigger);
@@ -1081,6 +1131,10 @@ const PRESETS = {
              fTDC: DEFAULTS.fTDC, fPulser: DEFAULTS.fPulser, fTrigger: DEFAULTS.fTrigger,
              trigEnabled: false, windowOn: false, twinNs: DEFAULTS.twinNs,
              errN: DEFAULTS.errN, errRangeNs: DEFAULTS.errRangeNs },
+  "1 step": { nTaps: DEFAULTS.nTaps, tp: DEFAULTS.tp, devMax: DEFAULTS.devMax,
+             fTDC: DEFAULTS.fTDC, fPulser: DEFAULTS.fPulser, fTrigger: DEFAULTS.fTrigger,
+             trigEnabled: true, windowOn: false, twinNs: DEFAULTS.twinNs,
+             errN: DEFAULTS.errN, errRangeNs: DEFAULTS.errRangeNs },
   wobble: { nTaps: 500, tp: 20, devMax: 15, fTDC: 150, fPulser: 10001.1, fTrigger: 1299.8,
             trigEnabled: true, windowOn: false, twinNs: 1000,
             errN: 100000, errRangeNs: 1 },
@@ -1093,6 +1147,15 @@ const PRESETS = {
   "2 towers": { nTaps: 500, tp: 20, devMax: 0, fTDC: 150, fPulser: 15001.1, fTrigger: 2000,
             trigEnabled: true, windowOn: false, twinNs: 1000,
             errN: 100000, errRangeNs: 1 },
+  "wavy staircase": { nTaps: 500, tp: 20, devMax: 0, fTDC: 150, fPulser: 15001.1, fTrigger: 1505,
+            trigEnabled: true, windowOn: false, twinNs: 1000,
+            errN: 100000, errRangeNs: 1 },
+  "tall grass": { nTaps: 500, tp: 20, devMax: 0, fTDC: 150, fPulser: 149999, fTrigger: 75000,
+            trigEnabled: true, windowOn: false, twinNs: 1000,
+            errN: 100000, errRangeNs: 1 },
+  "needles": { nTaps: 500, tp: 20, devMax: 0, fTDC: 150, fPulser: 149999, fTrigger: 10000,
+            trigEnabled: true, windowOn: false, twinNs: 1000,
+            errN: 100000, errRangeNs: 1 },
 };
 function applyPreset(name) {
   const p = PRESETS[name];
@@ -1100,6 +1163,7 @@ function applyPreset(name) {
   setTaps(p.nTaps);
   setTp(p.tp);
   setDevMax(p.devMax);
+  setTLoop(p.tLoop || 0);
   setFTDC(p.fTDC);
   setFPulser(p.fPulser);
   setFTrigger(p.fTrigger);
@@ -1138,6 +1202,8 @@ tpSlider.addEventListener("input",      () => { tpNum.value = tpSlider.value; se
 tpNum.addEventListener("change",        () => setTp(+tpNum.value || DEFAULTS.tp));
 devSlider.addEventListener("input",     () => { devNum.value = devSlider.value; setDevMax(+devSlider.value); });
 devNum.addEventListener("change",       () => setDevMax(+devNum.value || DEFAULTS.devMax));
+tLoopSlider.addEventListener("input",   () => { tLoopNum.value = tLoopSlider.value; setTLoop(+tLoopSlider.value); });
+tLoopNum.addEventListener("change",     () => setTLoop(+tLoopNum.value || DEFAULTS.tLoop));
 fTdcSlider.addEventListener("input",    () => { fTdcNum.value = fTdcSlider.value; setFTDC(+fTdcSlider.value); });
 fTdcNum.addEventListener("change",      () => setFTDC(+fTdcNum.value || DEFAULTS.fTDC));
 fPulserSlider.addEventListener("input", () => { fPulserNum.value = fPulserSlider.value; setFPulser(+fPulserSlider.value); });
